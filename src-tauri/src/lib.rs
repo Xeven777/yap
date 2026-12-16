@@ -1,5 +1,5 @@
 mod commands;
-pub use commands::{HttpClient, LocalWhisperState, RecordingState};
+pub use commands::{HttpClient, LocalModelState, RecordingState};
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -16,7 +16,7 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .manage(RecordingState::default())
         .manage(HttpClient(reqwest::Client::new()))
-        .manage(LocalWhisperState::default())
+        .manage(LocalModelState::default())
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 win.show().ok();

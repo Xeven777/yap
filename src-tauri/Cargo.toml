@@ -21,8 +21,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util
 reqwest = { version = "0.12", features = ["multipart", "json"] }
 cpal = "0.15"
 hound = "3"
-whisper-rs = "0.14"
+# All local ASR (Parakeet/Qwen/Whisper GGUF) runs through transcribe.cpp.
+# shortcut: CPU-only static build (parity with previous whisper-rs build); add "vulkan"/"cuda" feature for GPU
+transcribe-cpp = { version = "0.6", default-features = false }
 keyring = "3"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+transcribe-cpp = { version = "0.6", default-features = false, features = ["metal"] }
 
 # Cross-platform keyboard injection (Windows + macOS)
 [target.'cfg(not(target_os = "linux"))'.dependencies]

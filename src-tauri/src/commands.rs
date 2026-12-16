@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use transcribe_cpp::{Model, RunOptions};
 
 // --- Recording state ---------------------------------------------------------
 
@@ -35,17 +35,17 @@ unsafe impl Send for RecordingState {}
 unsafe impl Sync for RecordingState {}
 pub struct HttpClient(pub reqwest::Client);
 
-// --- Local Whisper state -----------------------------------------------------
+// --- Local model state -------------------------------------------------------
 
-type CtxCache = Arc<Mutex<Option<(String, Arc<WhisperContext>)>>>;
+type ModelCache = Arc<Mutex<Option<(String, Model)>>>;
 
-pub struct LocalWhisperState {
-    cached: CtxCache,
+pub struct LocalModelState {
+    cached: ModelCache,
     cancel: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
 }
 
-impl Default for LocalWhisperState {
+impl Default for LocalModelState {
     fn default() -> Self {
         Self {
             cached: Arc::new(Mutex::new(None)),
@@ -55,22 +55,17 @@ impl Default for LocalWhisperState {
     }
 }
 
-unsafe impl Send for LocalWhisperState {}
-unsafe impl Sync for LocalWhisperState {}
-
-fn get_or_load_ctx(cache: &CtxCache, path: &str) -> Result<Arc<WhisperContext>, String> {
+fn get_or_load_model(cache: &ModelCache, path: &str) -> Result<Model, String> {
     let mut guard = cache.lock().unwrap();
-    if let Some((p, ctx)) = guard.as_ref() {
+    if let Some((p, m)) = guard.as_ref() {
         if p == path {
-            return Ok(Arc::clone(ctx));
+            return Ok(m.clone());
         }
     }
-    eprintln!("[yap] loading whisper model: {path}");
-    let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
-        .map_err(|e| format!("Failed to load model: {e}"))?;
-    let ctx = Arc::new(ctx);
-    *guard = Some((path.to_string(), Arc::clone(&ctx)));
-    Ok(ctx)
+    eprintln!("[yap] loading local model: {path}");
+    let model = Model::load(path).map_err(|e| format!("Failed to load model: {e}"))?;
+    *guard = Some((path.to_string(), model.clone()));
+    Ok(model)
 }
 
 // --- Settings (single JSON file, replaces 12 txt files) ----------------------
@@ -98,7 +93,7 @@ impl Default for Settings {
             hotkey_mode: "toggle".into(),
             language: String::new(),
             backend: "groq".into(),
-            active_model: "ggml-large-v3-turbo-q5_0".into(),
+            active_model: "parakeet-tdt-0.6b-v3-q5_k_m".into(),
             mic_device: String::new(),
             cleanup_enabled: false,
             cleanup_style: "polished".into(),
@@ -116,7 +111,14 @@ impl Settings {
         if self.hotkey.trim().is_empty() { self.hotkey = d.hotkey; }
         if self.hotkey_mode != "hold" { self.hotkey_mode = "toggle".into(); }
         if self.backend != "local" { self.backend = "groq".into(); }
-        if self.active_model.trim().is_empty() { self.active_model = d.active_model; }
+        // Legacy whisper.cpp (ggml-*.bin) ids -> transcribe.cpp GGUF ids.
+        self.active_model = match self.active_model.as_str() {
+            "ggml-large-v3-turbo" | "ggml-large-v3-turbo-q5_0" => "whisper-large-v3-turbo-q5_k_m".into(),
+            "ggml-small" | "ggml-small-q5_1" => "whisper-small-q5_k_m".into(),
+            "ggml-tiny-q5_1" | "ggml-base" => "moonshine-streaming-small-q8_0".into(),
+            other => other.to_string(),
+        };
+        if !MODELS.iter().any(|m| m.id == self.active_model) { self.active_model = d.active_model.clone(); }
         if self.cleanup_style.trim().is_empty() { self.cleanup_style = d.cleanup_style; }
         self.noise_gate = self.noise_gate.clamp(0.0, 0.05);
         self.vad_threshold = self.vad_threshold.clamp(0.0, 0.1);
@@ -275,20 +277,22 @@ pub struct ModelEntry {
     pub id: &'static str,
     pub label: &'static str,
     pub filename: &'static str,
+    /// Hugging Face repo the GGUF is downloaded from (resolve/main/<filename>).
+    pub repo: &'static str,
     pub size_bytes: u64,
     pub recommended: bool,
 }
 
+// GGUFs via transcribe.cpp (handy-computer org on HF, WER-validated ports).
 pub const MODELS: &[ModelEntry] = &[
-    ModelEntry { id: "ggml-tiny-q5_1", label: "Tiny (Q5)", filename: "ggml-tiny-q5_1.bin", size_bytes: 31_953_664, recommended: false },
-    ModelEntry { id: "ggml-base", label: "Base", filename: "ggml-base.bin", size_bytes: 147_951_465, recommended: false },
-    ModelEntry { id: "ggml-small-q5_1", label: "Small (Q5)", filename: "ggml-small-q5_1.bin", size_bytes: 189_892_584, recommended: false },
-    ModelEntry { id: "ggml-small", label: "Small", filename: "ggml-small.bin", size_bytes: 487_601_465, recommended: false },
-    ModelEntry { id: "ggml-large-v3-turbo-q5_0", label: "Large Turbo (Q5)", filename: "ggml-large-v3-turbo-q5_0.bin", size_bytes: 573_645_800, recommended: true },
-    ModelEntry { id: "ggml-large-v3-turbo", label: "Large Turbo", filename: "ggml-large-v3-turbo.bin", size_bytes: 916_716_544, recommended: false },
+    ModelEntry { id: "moonshine-streaming-small-q8_0", label: "Moonshine Streaming Small (Q8) · EN · 199 MB", filename: "moonshine-streaming-small-Q8_0.gguf", repo: "handy-computer/moonshine-streaming-small-gguf", size_bytes: 198_506_848, recommended: false },
+    ModelEntry { id: "whisper-small-q5_k_m", label: "Whisper Small (Q5) · 99 langs · 194 MB", filename: "whisper-small-Q5_K_M.gguf", repo: "handy-computer/whisper-small-gguf", size_bytes: 193_749_056, recommended: false },
+    ModelEntry { id: "parakeet-tdt-0.6b-v3-q4_k_m", label: "Parakeet TDT v3 (Q4) · 25 EU langs · 485 MB", filename: "parakeet-tdt-0.6b-v3-Q4_K_M.gguf", repo: "handy-computer/parakeet-tdt-0.6b-v3-gguf", size_bytes: 485_425_504, recommended: false },
+    ModelEntry { id: "parakeet-tdt-0.6b-v3-q5_k_m", label: "Parakeet TDT v3 (Q5) · 25 EU langs · 549 MB", filename: "parakeet-tdt-0.6b-v3-Q5_K_M.gguf", repo: "handy-computer/parakeet-tdt-0.6b-v3-gguf", size_bytes: 548_946_272, recommended: true },
+    ModelEntry { id: "parakeet-ultra-q5_k_m", label: "Parakeet Ultra (Q5) · 25 EU langs · 550 MB", filename: "parakeet-ultra-Q5_K_M.gguf", repo: "handy-computer/parakeet-ultra-gguf", size_bytes: 549_800_864, recommended: false },
+    ModelEntry { id: "qwen3-asr-0.6b-q4_k_m", label: "Qwen3-ASR 0.6B (Q4) · 30 langs incl. Hindi · 590 MB", filename: "Qwen3-ASR-0.6B-Q4_K_M.gguf", repo: "handy-computer/Qwen3-ASR-0.6B-gguf", size_bytes: 589_560_480, recommended: false },
+    ModelEntry { id: "whisper-large-v3-turbo-q5_k_m", label: "Whisper Large v3 Turbo (Q5) · 99 langs · 620 MB", filename: "whisper-large-v3-turbo-Q5_K_M.gguf", repo: "handy-computer/whisper-large-v3-turbo-gguf", size_bytes: 619_628_096, recommended: false },
 ];
-
-const HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
 #[derive(Serialize, Clone)]
 struct DownloadProgress { model_id: String, downloaded: u64, total: u64 }
@@ -410,7 +414,7 @@ pub fn cancel_recording(state: State<'_, RecordingState>, app: AppHandle) {
 pub async fn stop_recording(
     state: State<'_, RecordingState>,
     http: State<'_, HttpClient>,
-    whisper: State<'_, LocalWhisperState>,
+    local: State<'_, LocalModelState>,
     app: AppHandle,
     api_key: String,
     language: Option<String>,
@@ -439,7 +443,7 @@ pub async fn stop_recording(
     let resampled = resample_to_16k(trimmed.to_vec(), capture_rate);
 
     let raw_text = if backend == "local" {
-        transcribe_local(&app, &whisper, resampled, language.as_deref(), model_id.as_deref()).await?
+        transcribe_local(&app, &local, resampled, language.as_deref(), model_id.as_deref()).await?
     } else {
         let bytes = wav_bytes(&resampled)?;
         transcribe(&http.0, bytes, &api_key, language.as_deref()).await?
@@ -564,7 +568,7 @@ Rules:\n\
 async fn cleanup_text(client: &reqwest::Client, text: &str, api_key: &str, prompt: &str) -> Result<String, String> {
     let system = if prompt.trim().is_empty() { CLEANUP_SYSTEM_PROMPT.to_string() } else { prompt.trim().to_string() };
     let body = serde_json::json!({
-        "model": "llama-3.1-8b-instant",
+        "model": "openai/gpt-oss-20b",
         "temperature": 0.2,
         "messages": [
             {"role": "system", "content": system},
@@ -580,7 +584,7 @@ async fn cleanup_text(client: &reqwest::Client, text: &str, api_key: &str, promp
     json["choices"][0]["message"]["content"].as_str().map(|s| s.trim().trim_matches('"').to_string()).ok_or_else(|| format!("Unexpected Groq response: {json}"))
 }
 
-// --- Local Whisper ------------------------------------------------------------
+// --- Local transcription (transcribe.cpp) -------------------------------------
 
 fn model_path(app: &AppHandle, model_id: &str) -> Result<(String, String), String> {
     let model = MODELS.iter().find(|m| m.id == model_id).ok_or_else(|| format!("Unknown model: {model_id}"))?;
@@ -590,46 +594,35 @@ fn model_path(app: &AppHandle, model_id: &str) -> Result<(String, String), Strin
 }
 
 #[tauri::command]
-pub async fn warm_model(whisper: State<'_, LocalWhisperState>, app: AppHandle, model_id: String) -> Result<(), String> {
+pub async fn warm_model(local: State<'_, LocalModelState>, app: AppHandle, model_id: String) -> Result<(), String> {
     let (path, _label) = model_path(&app, &model_id)?;
-    let cache = Arc::clone(&whisper.cached);
-    tokio::task::spawn_blocking(move || get_or_load_ctx(&cache, &path).map(|_| ()))
+    let cache = Arc::clone(&local.cached);
+    tokio::task::spawn_blocking(move || get_or_load_model(&cache, &path).map(|_| ()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 async fn transcribe_local(
     app: &AppHandle,
-    whisper: &LocalWhisperState,
+    local: &LocalModelState,
     samples: Vec<f32>,
     language: Option<&str>,
     model_id: Option<&str>,
 ) -> Result<String, String> {
-    let model_id = model_id.unwrap_or("ggml-large-v3-turbo-q5_0");
+    let model_id = model_id.unwrap_or("parakeet-tdt-0.6b-v3-q5_k_m");
     let (path, label) = model_path(app, model_id)?;
     if !std::path::Path::new(&path).exists() {
-        return Err(format!("Model '{label}' is not downloaded. Open Settings → Local Whisper to download it."));
+        return Err(format!("Model '{label}' is not downloaded. Open Settings to download it."));
     }
-    let cache = Arc::clone(&whisper.cached);
+    let cache = Arc::clone(&local.cached);
+    // Empty = autodetect. Families without a language hint ignore it with a warning (native side).
     let lang_owned = language.filter(|l| !l.is_empty()).map(|l| l.to_string());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i32;
     tokio::task::spawn_blocking(move || {
-        let ctx = get_or_load_ctx(&cache, &path)?;
-        let mut wstate = ctx.create_state().map_err(|e| e.to_string())?;
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(lang_owned.as_deref());
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_special(false);
-        params.set_single_segment(false);
-        params.set_n_threads(threads);
-        wstate.full(params, &samples).map_err(|e| e.to_string())?;
-        let n = wstate.full_n_segments().map_err(|e| e.to_string())?;
-        let mut text = String::new();
-        for i in 0..n {
-            text.push_str(&wstate.full_get_segment_text(i).map_err(|e| e.to_string())?);
-        }
-        Ok::<String, String>(text.trim().to_string())
+        let model = get_or_load_model(&cache, &path)?;
+        let mut session = model.session().map_err(|e| e.to_string())?;
+        let opts = RunOptions { language: lang_owned, ..Default::default() };
+        let result = session.run(&samples, &opts).map_err(|e| e.to_string())?;
+        Ok::<String, String>(result.text.trim().to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -648,8 +641,8 @@ pub fn list_models(app: AppHandle) -> Vec<ModelStatus> {
 }
 
 #[tauri::command]
-pub async fn download_model(app: AppHandle, http: State<'_, HttpClient>, whisper: State<'_, LocalWhisperState>, model_id: String) -> Result<(), String> {
-    if whisper.downloading.load(Ordering::SeqCst) {
+pub async fn download_model(app: AppHandle, http: State<'_, HttpClient>, local: State<'_, LocalModelState>, model_id: String) -> Result<(), String> {
+    if local.downloading.load(Ordering::SeqCst) {
         return Err("A download is already in progress".into());
     }
     let model = MODELS.iter().find(|m| m.id == model_id).ok_or_else(|| format!("Unknown model: {model_id}"))?;
@@ -657,11 +650,11 @@ pub async fn download_model(app: AppHandle, http: State<'_, HttpClient>, whisper
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let final_path = dir.join(model.filename);
     let tmp_path = dir.join(format!("{}.tmp", model.filename));
-    whisper.cancel.store(false, Ordering::SeqCst);
-    whisper.downloading.store(true, Ordering::SeqCst);
-    let url = format!("{HF_BASE}/{}", model.filename);
-    let cancel = Arc::clone(&whisper.cancel);
-    let downloading = Arc::clone(&whisper.downloading);
+    local.cancel.store(false, Ordering::SeqCst);
+    local.downloading.store(true, Ordering::SeqCst);
+    let url = format!("https://huggingface.co/{}/resolve/main/{}", model.repo, model.filename);
+    let cancel = Arc::clone(&local.cancel);
+    let downloading = Arc::clone(&local.downloading);
     let mid = model_id.clone();
     let app_c = app.clone();
 
@@ -708,17 +701,17 @@ pub async fn download_model(app: AppHandle, http: State<'_, HttpClient>, whisper
 }
 
 #[tauri::command]
-pub fn cancel_download(whisper: State<'_, LocalWhisperState>) {
-    whisper.cancel.store(true, Ordering::SeqCst);
+pub fn cancel_download(local: State<'_, LocalModelState>) {
+    local.cancel.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
-pub fn delete_model(app: AppHandle, whisper: State<'_, LocalWhisperState>, model_id: String) -> Result<(), String> {
+pub fn delete_model(app: AppHandle, local: State<'_, LocalModelState>, model_id: String) -> Result<(), String> {
     let model = MODELS.iter().find(|m| m.id == model_id).ok_or_else(|| format!("Unknown model: {model_id}"))?;
     let dir = model_dir(&app).ok_or("Could not resolve app data dir")?;
     let path = dir.join(model.filename);
     if path.exists() {
-        let mut cache = whisper.cached.lock().unwrap();
+        let mut cache = local.cached.lock().unwrap();
         if let Some((ref p, _)) = *cache {
             if *p == path.to_string_lossy() { *cache = None; }
         }
@@ -812,6 +805,38 @@ mod tests {
         assert_eq!(s.hotkey, "Ctrl+Shift+Space");
         assert_eq!(s.backend, "groq");
         assert!(s.restore_clipboard);
+    }
+
+    #[test]
+    fn default_model_exists_in_catalogue() {
+        assert!(MODELS.iter().any(|m| m.id == Settings::default().active_model));
+        assert_eq!(MODELS.iter().filter(|m| m.recommended).count(), 1);
+    }
+
+    #[test]
+    fn legacy_ggml_model_ids_migrate() {
+        let mut s = Settings::default();
+        s.active_model = "ggml-large-v3-turbo-q5_0".into();
+        assert_eq!(s.clone().normalized().active_model, "whisper-large-v3-turbo-q5_k_m");
+        s.active_model = "no-such-model".into();
+        assert_eq!(s.normalized().active_model, Settings::default().active_model);
+    }
+
+    // Manual smoke test (needs a downloaded GGUF + 16kHz WAV):
+    // YAP_SMOKE_MODEL=/path/model.gguf YAP_SMOKE_WAV=/path/jfk.wav cargo test smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn smoke_transcribe_downloaded_model() {
+        let model_path = std::env::var("YAP_SMOKE_MODEL").expect("YAP_SMOKE_MODEL");
+        let wav_path = std::env::var("YAP_SMOKE_WAV").expect("YAP_SMOKE_WAV");
+        let mut reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 16_000);
+        let samples: Vec<f32> = reader.samples::<i16>().map(|s| s.unwrap() as f32 / i16::MAX as f32).collect();
+        let model = Model::load(&model_path).unwrap();
+        let mut session = model.session().unwrap();
+        let result = session.run(&samples, &RunOptions::default()).unwrap();
+        println!("[smoke] transcript: {}", result.text);
+        assert!(!result.text.trim().is_empty());
     }
 
     #[test]

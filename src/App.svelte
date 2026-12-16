@@ -86,7 +86,7 @@
 
   let backend = $state("groq");
   let cleanupEnabled = $state(false);
-  let activeModel = $state("ggml-large-v3-turbo-q5_0");
+  let activeModel = $state("parakeet-tdt-0.6b-v3-q5_k_m");
   let models: ModelStatus[] = $state([]);
   let downloadingModelId = $state<string | null>(null);
   let downloadProgress = $state<{ downloaded: number; total: number } | null>(null);
@@ -603,8 +603,8 @@
             onclick={() => (backend = "local")}
           >
             <HardDrive size={14} strokeWidth={2} />
-            <span>Whisper</span>
-            <em>local</em>
+            <span>Local</span>
+            <em>on-device</em>
           </button>
         </div>
       </div>

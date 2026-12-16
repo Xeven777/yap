@@ -44,8 +44,8 @@ Hotkey trigger              Hotkey trigger
                   Groq backend           Local backend
                   (cloud)                (offline)
                      ↓                        ↓
-              POST WAV to Groq        whisper-rs runs
-              whisper-large-v3-turbo  selected GGML model
+              POST WAV to Groq        transcribe.cpp runs
+              whisper-large-v3-turbo  selected GGUF model
                      └────────────┬────────────┘
                                   ↓
                            transcript → clipboard
@@ -82,7 +82,7 @@ sudo apt-get install -y \
   # or: ydotool   # Wayland paste (also needs ydotoold daemon)
 ```
 
-> `cmake` and `libclang-dev` are required to compile `whisper.cpp` (the local Whisper backend) from source. `xdotool` is for X11 paste injection.
+> `cmake` is required to compile `transcribe.cpp` (the local ASR backend) from source. `libclang-dev` is kept for other native deps. `xdotool` is for X11 paste injection.
 
 ### Windows
 
@@ -92,19 +92,13 @@ Install the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visua
 # Or install via winget:
 winget install Microsoft.VisualStudio.2022.BuildTools
 winget install Kitware.CMake
-winget install LLVM.LLVM   # provides libclang for bindgen
-```
-
-After installing LLVM, set the env var so bindgen can find it:
-```powershell
-[System.Environment]::SetEnvironmentVariable("LIBCLANG_PATH", "C:\Program Files\LLVM\bin", "User")
 ```
 
 ### macOS
 
 ```bash
 xcode-select --install        # Xcode command-line tools (clang, make)
-brew install cmake            # CMake for building whisper.cpp
+brew install cmake            # CMake for building transcribe.cpp
 ```
 
 ---
@@ -134,19 +128,22 @@ The app starts in the **system tray**. Click the tray icon to open the settings 
 1. Get a free API key at [console.groq.com](https://console.groq.com)
 2. Open Settings (tray icon or **⚙** button) → paste key → **Save**
 
-### Using Local Whisper (offline)
+### Using a local model (offline)
 
-1. Open Settings → switch backend to **Local Whisper**
-2. Pick a model and click **Download** — models are fetched from HuggingFace
+1. Open Settings → switch backend to **Local**
+2. Pick a model and click **Download** — GGUFs are fetched from HuggingFace (`handy-computer/*`, WER-validated transcribe.cpp ports) and run on-device via [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
 
 | Model | Size | Notes |
 |-------|------|-------|
-| Tiny (Q5) | 31 MB | Fastest; good for quick phrases |
-| Base | 142 MB | Balanced speed and accuracy |
-| Small (Q5) | 181 MB | Better accuracy, still fast |
-| Small | 466 MB | Full-precision small model |
-| **Large Turbo (Q5)** | **547 MB** | **Recommended — same arch as Groq, quantized** |
-| Large Turbo | 874 MB | Full-precision, highest quality |
+| Moonshine Streaming Small (Q8) | 199 MB | English only; smallest/fastest, streaming-capable |
+| Whisper Small (Q5) | 194 MB | 99 languages, small fallback |
+| Parakeet TDT v3 (Q4) | 485 MB | 25 European langs, auto-detect, built-in punctuation |
+| **Parakeet TDT v3 (Q5)** | **549 MB** | **Recommended default** |
+| Parakeet Ultra (Q5) | 550 MB | Newer Parakeet, slightly better EN/EU WER |
+| Qwen3-ASR 0.6B (Q4) | 590 MB | 30 langs incl. Hindi/Chinese; best multilingual accuracy-per-MB |
+| Whisper Large v3 Turbo (Q5) | 620 MB | 99 languages, highest-coverage fallback |
+
+> Migrating from older builds: previously downloaded `ggml-*.bin` Whisper files are no longer used (settings auto-migrate to the closest GGUF equivalent). You can delete them from the models folder to reclaim space.
 
 3. Once downloaded, select the model and click **Save**
 4. The model is cached in memory after first use so subsequent transcriptions are fast
@@ -193,9 +190,9 @@ Open via tray icon or the **⚙** button in the main window.
 
 | Setting | Description |
 |---------|-------------|
-| Backend | **Groq** (cloud, needs API key) or **Local Whisper** (offline, needs a downloaded model) |
+| Backend | **Groq** (cloud, needs API key) or **Local** (offline, needs a downloaded model) |
 | Groq API Key | Your `gsk_...` key from console.groq.com |
-| Model | Which downloaded GGML model to use for local transcription |
+| Model | Which downloaded GGUF model to use for local transcription |
 | Hotkey | Click the field, then press your shortcut to capture it (e.g. `Ctrl+Shift+D`, `Alt+Space`). Any combo your OS recognises will work. |
 | Hotkey mode | **Tap** (press to toggle) or **Hold** (push-to-talk — record while held) |
 | Language | Pick from the dropdown — a fixed language skips auto-detect, saves ~100 ms. |
@@ -295,7 +292,7 @@ yap/
 | `cpal 0.15` | Cross-platform audio capture (ALSA / PipeWire / WASAPI / CoreAudio) |
 | `hound 3` | Encode raw PCM → WAV (Groq path) |
 | `reqwest 0.12` | HTTP client for Groq API + model downloads |
-| `whisper-rs 0.14` | Rust bindings to whisper.cpp for local offline transcription |
+| `transcribe-cpp 0.6` | Rust bindings to transcribe.cpp (ggml) for local offline transcription — Parakeet/Qwen/Moonshine/Whisper GGUFs |
 | `tauri-plugin-global-shortcut` | System-wide configurable hotkey |
 | `tauri-plugin-clipboard-manager` | Write transcript to clipboard |
 | `enigo 0.2` | Keyboard injection on Windows + macOS |
@@ -311,7 +308,7 @@ yap/
 3. **VAD trim** — After recording stops, silence is trimmed from both ends (threshold 1%, 150 ms padding).
 4. **Resample** — Linear interpolation to 16 kHz if the device captured at a different rate.
 5. **Transcribe (Groq)** — `hound` encodes a 16-bit PCM WAV in memory; no temp files; `reqwest` POSTs it to Groq's `/v1/audio/transcriptions`.
-6. **Transcribe (Local)** — Raw `f32` samples are passed directly to `whisper-rs` (no WAV write). The `WhisperContext` is cached in memory so the model loads only once per session. Inference runs in a `spawn_blocking` thread to avoid blocking the async runtime.
+6. **Transcribe (Local)** — Raw `f32` samples are passed directly to `transcribe-cpp` (no WAV write). The loaded `Model` is cached in memory so it loads only once per session; a fresh `Session` runs per utterance. Inference runs in a `spawn_blocking` thread to avoid blocking the async runtime.
 
 ---
 
@@ -381,9 +378,3 @@ API key is wrong or expired. Generate a new one at [console.groq.com](https://co
 Recording was very long. The free tier accepts up to 25 MB (~25 min at 16 kHz). VAD trimming reduces this automatically for typical short dictations.
 
 ---
-
-## Remaining optimisations
-
-- [ ] **Streaming transcription** — pipe audio chunks to a WebSocket ASR service; partial transcript visible while speaking. Needs a streaming-capable provider (Groq's Whisper endpoint is REST-only), so this is deferred until usage says users want it.
-- [ ] **Model download resume** — HTTP Range resume for large GGML models (a dropped connection currently restarts the download; progress events are throttled to 10/s).
-- [ ] **Signed builds** — code-signing certificates for macOS/Windows to remove Gatekeeper/SmartScreen warnings.
