@@ -90,7 +90,9 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-          key: ${{ matrix.platform }}-${{ matrix.name }}
+          # "-portable" suffix: abandon caches built before the portable-ggml fix
+          # (their CMakeCache pins GGML_NATIVE=ON in the restored build dir).
+          key: ${{ matrix.platform }}-${{ matrix.name }}-portable
 
       - name: Install Linux dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -115,7 +117,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Runner-native ggml (-march=native) SIGILLs on other CPUs; build the portable x86 floor.
-          TRANSCRIBE_CMAKE_ARGS: "-DTRANSCRIBE_X86_CONSERVATIVE=ON"
+          # Explicit -DGGML_NATIVE=OFF is required: the conservative option only sets
+          # defaults, which a cached CMakeCache (GGML_NATIVE=ON) silently overrides.
+          TRANSCRIBE_CMAKE_ARGS: "-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_NATIVE=OFF"
         with:
           tagName: ${{ needs.prepare.outputs.tag }}
           releaseName: "Yap ${{ needs.prepare.outputs.tag }}"
