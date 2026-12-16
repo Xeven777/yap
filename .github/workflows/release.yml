@@ -7,7 +7,47 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Manual "Run workflow" dispatches have no tag, and tauri-action only
+  # creates a release for tag refs. So on dispatch: bump the patch version
+  # in the 3 version files, commit, tag, and hand the tag to the build
+  # matrix. Tag pushes skip straight to the pushed tag. (The bot push does
+  # not re-trigger this workflow — GitHub suppresses token-push events.)
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: version
+        run: |
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          IFS=. read -r major minor patch <<< "$version"
+          while true; do
+            patch=$((patch + 1))
+            tag="v$major.$minor.$patch"
+            git rev-parse "$tag" >/dev/null 2>&1 || break
+          done
+          new="$major.$minor.$patch"
+          sed -i "s/\"version\": \"$version\"/\"version\": \"$new\"/" src-tauri/tauri.conf.json package.json
+          sed -i "0,/^version = \".*\"/s//version = \"$new\"/" src-tauri/Cargo.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898280+github-actions[bot]@users.noreply.github.com"
+          git add src-tauri/tauri.conf.json src-tauri/Cargo.toml package.json
+          git commit -m "chore: bump version to $new"
+          git tag "$tag"
+          git push origin "HEAD:${{ github.ref_name }}" "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     permissions:
       contents: write
     strategy:
@@ -29,6 +69,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
@@ -72,9 +114,11 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Runner-native ggml (-march=native) SIGILLs on other CPUs; build the portable x86 floor.
+          TRANSCRIBE_CMAKE_ARGS: "-DTRANSCRIBE_X86_CONSERVATIVE=ON"
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Yap ${{ github.ref_name }}"
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: "Yap ${{ needs.prepare.outputs.tag }}"
           releaseBody: |
             See the assets below to download a build for your platform.
 
