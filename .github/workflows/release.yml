@@ -20,9 +20,9 @@ jobs:
           - platform: windows-latest
             args: "--bundles msi,nsis"
             name: Windows
-          - platform: macos-latest
-            args: "--bundles dmg"
-            name: macOS
+          # - platform: macos-latest
+          #   args: "--bundles dmg"
+          #   name: macOS
 
     runs-on: ${{ matrix.platform }}
     name: Build ${{ matrix.name }}
@@ -80,6 +80,7 @@ jobs:
 
             **Linux:** `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), or `.AppImage` (any distro)
             **Windows:** `.msi` installer or `.exe` (NSIS)
+            <!-- macOS: build from source (see README) -->
 
             > Windows users: this build is unsigned. SmartScreen may show a warning — click **More info** → **Run anyway**.
           releaseDraft: true

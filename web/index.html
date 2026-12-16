@@ -666,8 +666,8 @@
                 <path d="M6 10V6a6 6 0 0 1 12 0v4" />
               </svg>
             </div>
-            <h3>Local Whisper, offline.</h3>
-            <p>Bundled whisper.cpp via whisper-rs. Pick a model from Tiny (31 MB) up to Large Turbo (874 MB). Cached in memory after first run.</p>
+            <h3>Local models, offline.</h3>
+            <p>Runs on-device via transcribe.cpp — Parakeet, Qwen3-ASR, Moonshine, or Whisper GGUFs from 199 MB up. Cached in memory after first run.</p>
           </div>
           <div class="feature">
             <div class="ico">
@@ -750,7 +750,7 @@
           <div class="step">
             <div class="num">03</div>
             <h4>transcribe</h4>
-            <p>Either POST a WAV to Groq, or run whisper-rs in a blocking thread.</p>
+            <p>Either POST a WAV to Groq, or run a local model on-device in a blocking thread.</p>
           </div>
           <div class="step">
             <div class="num">04</div>
@@ -783,13 +783,13 @@
           </div>
           <div class="backend">
             <div class="badge">offline</div>
-            <h3>Local Whisper</h3>
-            <p>whisper.cpp via whisper-rs. Pick a GGML model that suits your machine.</p>
+            <h3>Local</h3>
+            <p>transcribe.cpp on-device. Pick a GGUF model that suits your machine.</p>
             <ul>
-              <li><span>tiny (q5)</span><span>31 MB</span></li>
-              <li><span>base</span><span>142 MB</span></li>
-              <li><span>large turbo (q5)</span><span>547 MB</span></li>
-              <li><span>large turbo</span><span>874 MB</span></li>
+              <li><span>moonshine streaming small</span><span>199 MB</span></li>
+              <li><span>parakeet tdt v3 (q5)</span><span>549 MB</span></li>
+              <li><span>qwen3-asr 0.6b (q4)</span><span>590 MB</span></li>
+              <li><span>whisper large turbo (q5)</span><span>620 MB</span></li>
             </ul>
           </div>
         </div>
