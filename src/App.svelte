@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { emit, listen } from "@tauri-apps/api/event";
-  import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+  import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+  import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
   import { register, unregister } from "@tauri-apps/plugin-global-shortcut";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import { onMount, onDestroy } from "svelte";
@@ -21,10 +22,13 @@
     X,
     Check,
     LoaderCircle,
-    TriangleAlert,
     CircleCheck,
     CircleAlert,
     ArrowLeft,
+    Copy,
+    RotateCcw,
+    History,
+    Circle,
   } from "@lucide/svelte";
   import "./app.css";
 
@@ -38,6 +42,30 @@
     recommended: boolean;
     downloaded: boolean;
   }
+
+  interface Settings {
+    hotkey: string; hotkey_mode: string; language: string; backend: string;
+    active_model: string; mic_device: string; cleanup_enabled: boolean;
+    cleanup_style: string; custom_prompt: string; noise_gate: number;
+    vad_threshold: number; restore_clipboard: boolean;
+  }
+  interface HistoryEntry { id: number; text: string; backend: string }
+
+  const CLEANUP_PRESETS: Record<string, string> = {
+    polished: "",
+    meeting: "Rewrite this voice transcript as clear meeting notes: short bullet action items, who is responsible when mentioned, decisions highlighted. Remove filler. Output ONLY the notes.",
+    email: "Rewrite this voice transcript as a polite, concise email draft. Add a greeting placeholder [Name] only if none is implied. Output ONLY the email.",
+    code: "Rewrite this voice transcript as a developer comment / ticket note: precise, imperative, preserve identifiers, backtick code-like terms. Output ONLY the note.",
+    custom: "",
+  };
+  const LANGUAGES: [string, string][] = [
+    ["", "Auto-detect"], ["en", "English"], ["es", "Spanish"], ["fr", "French"],
+    ["de", "German"], ["it", "Italian"], ["pt", "Portuguese"], ["nl", "Dutch"],
+    ["pl", "Polish"], ["ru", "Russian"], ["ja", "Japanese"], ["ko", "Korean"],
+    ["zh", "Chinese"], ["hi", "Hindi"], ["ar", "Arabic"], ["sv", "Swedish"],
+    ["da", "Danish"], ["fi", "Finnish"], ["no", "Norwegian"], ["tr", "Turkish"],
+  ];
+  const MAX_RECORDING_SEC = 120;
 
   interface DownloadProgressEvent {
     model_id: string;
@@ -64,6 +92,23 @@
   let downloadProgress = $state<{ downloaded: number; total: number } | null>(null);
   let downloadError = $state("");
 
+  let micDevice = $state("");
+  let noiseGate = $state(0.005);
+  let vadThreshold = $state(0.01);
+  let restoreClipboard = $state(true);
+  let cleanupStyle = $state("polished");
+  let customPrompt = $state("");
+  let devices: string[] = $state([]);
+  let history: HistoryEntry[] = $state([]);
+  let level = $state(0);
+  let elapsedSec = $state(0);
+  let settingsLoaded = $state(false);
+  let autostartEnabled = $state(false);
+  let testingMic = $state(false);
+  let warmedModel = "";
+  let unlistenLevel: (() => void) | null = null;
+  let unlistenCancelled: (() => void) | null = null;
+
   let win: ReturnType<typeof getCurrentWebviewWindow> | null = null;
   let unlistenProgress: (() => void) | null = null;
   let unlistenDone: (() => void) | null = null;
@@ -73,6 +118,9 @@
     emit("yap://state", status);
   });
 
+  let elapsedLabel = $derived(
+    `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, "0")}`
+  );
   let statusLabel = $derived<Record<Status, string>>({
     idle: "Ready",
     recording: "Recording",
@@ -88,8 +136,8 @@
       ? `Hold ${activeHotkey || hotkey} to talk`
       : `Press ${activeHotkey || hotkey} to start`,
     recording: activeHotkeyMode === "hold"
-      ? "Release the hotkey to stop"
-      : "Press the hotkey again to stop",
+      ? `Release the hotkey to stop · ${elapsedLabel}`
+      : `Press the hotkey again to stop · ${elapsedLabel}`,
     transcribing: "Just a moment…",
     done: "Pasted into the focused field",
     error: errorMsg || "Try again",
@@ -109,21 +157,40 @@
     else if (status === "recording") await stopRecording();
   }
 
+  let levelPct = $derived(Math.min(100, Math.round(level * 300)));
+  function cleanupPrompt(): string {
+    if (!cleanupEnabled) return "";
+    if (cleanupStyle === "custom") return customPrompt.trim();
+    return CLEANUP_PRESETS[cleanupStyle] ?? "";
+  }
+
   async function loadModels() {
     models = await invoke<ModelStatus[]>("list_models");
   }
 
   onMount(async () => {
     win = getCurrentWebviewWindow();
-    apiKey = await invoke<string>("get_api_key");
-    language = await invoke<string>("get_language");
-    hotkey = await invoke<string>("get_hotkey");
-    hotkeyMode = (await invoke<string>("get_hotkey_mode")) as "toggle" | "hold";
+    const [st, key, mdl, hist, devs] = await Promise.all([
+      invoke<Settings>("get_settings"),
+      invoke<string>("get_api_key"),
+      invoke<ModelStatus[]>("list_models"),
+      invoke<HistoryEntry[]>("get_history"),
+      invoke<string[]>("list_input_devices"),
+    ]);
+    hotkey = st.hotkey; language = st.language; backend = st.backend;
+    activeModel = st.active_model; cleanupEnabled = st.cleanup_enabled;
+    cleanupStyle = st.cleanup_style; customPrompt = st.custom_prompt;
+    micDevice = st.mic_device; noiseGate = st.noise_gate;
+    vadThreshold = st.vad_threshold; restoreClipboard = st.restore_clipboard;
+    hotkeyMode = st.hotkey_mode as "toggle" | "hold";
     activeHotkeyMode = hotkeyMode;
-    backend = await invoke<string>("get_backend");
-    activeModel = await invoke<string>("get_active_model");
-    cleanupEnabled = await invoke<boolean>("get_cleanup_enabled");
-    await loadModels();
+    apiKey = key; models = mdl; history = hist; devices = devs;
+    autostartEnabled = await autostartIsEnabled().catch(() => false);
+    settingsLoaded = true;
+    if (backend === "local" && mdl.find((m) => m.id === activeModel)?.downloaded) {
+      warmedModel = activeModel;
+      invoke("warm_model", { modelId: activeModel }).catch(() => {});
+    }
 
     try {
       await register(hotkey, shortcutHandler);
@@ -144,6 +211,10 @@
       await loadModels();
     });
 
+    unlistenLevel = await listen<number>("yap://level", (e) => { level = e.payload; });
+    unlistenCancelled = await listen("yap://cancelled", () => {
+      status = "idle"; testingMic = false; level = 0;
+    });
     unlistenError = await listen<{ model_id: string; error: string }>("download_error", (e) => {
       if (e.payload.error !== "Cancelled") {
         downloadError = `Download failed: ${e.payload.error}`;
@@ -158,6 +229,8 @@
     unlistenProgress?.();
     unlistenDone?.();
     unlistenError?.();
+    unlistenLevel?.();
+    unlistenCancelled?.();
   });
 
   async function startRecording() {
@@ -165,7 +238,7 @@
     transcript = "";
     errorMsg = "";
     try {
-      await invoke("start_recording");
+      await invoke("start_recording", { deviceName: micDevice || null, noiseGate });
     } catch (e) {
       status = "error";
       errorMsg = String(e);
@@ -176,17 +249,30 @@
   async function stopRecording() {
     status = "transcribing";
     try {
+      const prevClipboard = restoreClipboard
+        ? await readText().catch(() => null)
+        : null;
       transcript = await invoke<string>("stop_recording", {
         apiKey,
         language: language || null,
         backend,
         modelId: activeModel,
         cleanup: cleanupEnabled && !!apiKey,
+        cleanupPrompt: cleanupPrompt() || null,
+        vadThreshold,
       });
       status = "done";
+      history = await invoke<HistoryEntry[]>("get_history").catch(() => history);
       await writeText(transcript);
       await new Promise((r) => setTimeout(r, 80));
       await invoke("paste_text");
+      if (restoreClipboard && prevClipboard !== null) {
+        await new Promise((r) => setTimeout(r, 350));
+        const cur = await readText().catch(() => null);
+        if (cur === transcript && prevClipboard !== transcript) {
+          await writeText(prevClipboard).catch(() => {});
+        }
+      }
     } catch (e) {
       status = "error";
       errorMsg = String(e);
@@ -197,40 +283,90 @@
     }
   }
 
-  async function saveSettings() {
-    if (hotkey !== activeHotkey) {
+  // Recording timer + max-duration auto-stop.
+  $effect(() => {
+    if (status !== "recording") { elapsedSec = 0; return; }
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      elapsedSec = Math.floor((Date.now() - t0) / 1000);
+      if (elapsedSec >= MAX_RECORDING_SEC) {
+        clearInterval(iv);
+        void stopRecording();
+      }
+    }, 250);
+    return () => clearInterval(iv);
+  });
+
+  async function testMic() {
+    testingMic = true;
+    await startRecording();
+    setTimeout(() => { invoke("cancel_recording").catch(() => {}); }, 3000);
+  }
+
+  async function copyText(t: string) { await writeText(t).catch(() => {}); }
+  async function repaste(t: string) {
+    await writeText(t).catch(() => {});
+    await new Promise((r) => setTimeout(r, 80));
+    await invoke("paste_text").catch(() => {});
+  }
+  async function removeHistory(id: number) {
+    await invoke("delete_history", { id }).catch(() => {});
+    history = await invoke<HistoryEntry[]>("get_history").catch(() => history);
+  }
+  async function clearHistory() {
+    await invoke("clear_history").catch(() => {});
+    history = [];
+  }
+  async function toggleAutostart() {
+    autostartEnabled = !autostartEnabled;
+    try {
+      if (autostartEnabled) await autostartEnable(); else await autostartDisable();
+    } catch (e) {
+      autostartEnabled = !autostartEnabled;
+      errorMsg = `Autostart failed: ${e}`;
+    }
+  }
+
+  async function persist(st: Settings, key: string) {
+    if (st.hotkey !== activeHotkey) {
       const prev = activeHotkey;
       try {
         if (prev) await unregister(prev).catch(() => {});
-        await register(hotkey, shortcutHandler);
-        await invoke("save_hotkey", { hotkey });
-        activeHotkey = hotkey;
+        await register(st.hotkey, shortcutHandler);
+        activeHotkey = st.hotkey;
       } catch (e) {
-        // restore previous registration so the app keeps working
         if (prev) {
-          try {
-            await register(prev, shortcutHandler);
-            activeHotkey = prev;
-          } catch {
-            activeHotkey = "";
-          }
+          try { await register(prev, shortcutHandler); activeHotkey = prev; }
+          catch { activeHotkey = ""; }
         }
-        errorMsg = `'${hotkey}' not recognised (${e}) — reverted.`;
+        errorMsg = `'${st.hotkey}' not recognised (${e}) — reverted.`;
         hotkey = activeHotkey;
         return;
       }
     }
-    if (hotkeyMode !== activeHotkeyMode) {
-      await invoke("save_hotkey_mode", { mode: hotkeyMode });
-      activeHotkeyMode = hotkeyMode;
+    if (st.hotkey_mode !== activeHotkeyMode) activeHotkeyMode = st.hotkey_mode as "toggle" | "hold";
+    await invoke("save_settings", { settings: st }).catch((e) => { errorMsg = String(e); });
+    await invoke("save_api_key", { key }).catch((e) => { errorMsg = String(e); });
+    if (st.backend === "local" && st.active_model !== warmedModel && models.find((m) => m.id === st.active_model)?.downloaded) {
+      warmedModel = st.active_model;
+      invoke("warm_model", { modelId: st.active_model }).catch(() => {});
     }
-    await invoke("save_api_key", { key: apiKey });
-    await invoke("save_language", { language });
-    await invoke("save_backend", { backend });
-    await invoke("save_active_model", { modelId: activeModel });
-    await invoke("save_cleanup_enabled", { enabled: cleanupEnabled });
-    showSettings = false;
   }
+
+  // Autosave: any settings change persists (debounced). No Save/Cancel bar.
+  $effect(() => {
+    const st: Settings = {
+      hotkey, hotkey_mode: hotkeyMode, language, backend,
+      active_model: activeModel, mic_device: micDevice,
+      cleanup_enabled: cleanupEnabled, cleanup_style: cleanupStyle,
+      custom_prompt: customPrompt, noise_gate: noiseGate,
+      vad_threshold: vadThreshold, restore_clipboard: restoreClipboard,
+    };
+    const key = apiKey;
+    if (!settingsLoaded) return;
+    const t = setTimeout(() => void persist(st, key), 500);
+    return () => clearTimeout(t);
+  });
 
   async function startDownload(modelId: string) {
     downloadError = "";
@@ -350,7 +486,9 @@
       <div class="hero-icon">
         {#if status === "recording"}
           <div class="wave">
-            <span></span><span></span><span></span><span></span><span></span>
+            {#each [0.7, 1.15, 0.85, 1.3, 0.6] as m}
+              <span style="transform: scaleY({Math.max(0.15, (levelPct / 100) * m * 1.6)})"></span>
+            {/each}
           </div>
         {:else if status === "transcribing"}
           <LoaderCircle size={26} strokeWidth={2.2} class="spin" />
@@ -380,18 +518,22 @@
 
     {#if !canRecord}
       <div class="notice">
-        <div class="notice-icon"><TriangleAlert size={14} strokeWidth={2.2} /></div>
         <div class="notice-body">
-          {#if backend === "groq"}
-            <strong>Groq API key required.</strong>
-            <span>Add one in Settings to start transcribing.</span>
-          {:else}
-            <strong>No model downloaded.</strong>
-            <span>Open Settings → Local Whisper to grab one.</span>
-          {/if}
+          <strong>Finish setup to start dictating</strong>
+          <div class="onboard-steps">
+            <span class="step" class:done={backend === "groq" ? !!apiKey : activeModelDownloaded}>
+              {#if (backend === "groq" ? !!apiKey : activeModelDownloaded)}<Check size={12} strokeWidth={3} />{:else}<Circle size={12} strokeWidth={2.2} />{/if}
+              {backend === "groq" ? "Add your Groq API key" : "Download a local model"}
+            </span>
+            <span class="step" class:done={!!activeHotkey}>
+              {#if activeHotkey}<Check size={12} strokeWidth={3} />{:else}<Circle size={12} strokeWidth={2.2} />{/if}
+              Hotkey registered
+            </span>
+            <span class="step"><Circle size={12} strokeWidth={2.2} /> Press the hotkey and speak</span>
+          </div>
         </div>
         <button class="notice-cta" onclick={() => (showSettings = true)}>
-          Open
+          Open settings
         </button>
       </div>
     {/if}
@@ -404,10 +546,33 @@
             {#if cleanupEnabled && apiKey}
               <span class="transcript-badge"><Wand2 size={10} strokeWidth={2.4} /> Polished</span>
             {/if}
-            <span class="transcript-meta">{transcript.length} chars</span>
+            <span class="transcript-meta">{transcript.trim().split(/\s+/).filter(Boolean).length} words · {transcript.length} chars</span>
           </div>
         </div>
         <div class="transcript-body">{transcript}</div>
+        <div class="transcript-actions">
+          <button class="btn btn-primary-sm" onclick={() => copyText(transcript)}><Copy size={11} strokeWidth={2.4} /> Copy</button>
+          <button class="btn btn-ghost" onclick={() => repaste(transcript)}><RotateCcw size={11} strokeWidth={2.2} /> Paste again</button>
+        </div>
+      </div>
+    {/if}
+
+    {#if history.length}
+      <div class="history">
+        <div class="transcript-head">
+          <span class="transcript-label"><History size={13} strokeWidth={2.2} /> History</span>
+          <button class="btn btn-icon btn-delete" title="Clear history" aria-label="Clear history" onclick={clearHistory}><Trash2 size={12} strokeWidth={2} /></button>
+        </div>
+        {#each history.slice(0, 8) as h (h.id)}
+          <div class="history-row">
+            <span class="history-text">{h.text}</span>
+            <span class="history-actions">
+              <button class="btn btn-icon" title="Copy" aria-label="Copy transcript" onclick={() => copyText(h.text)}><Copy size={12} strokeWidth={2.2} /></button>
+              <button class="btn btn-icon" title="Paste again" aria-label="Paste transcript again" onclick={() => repaste(h.text)}><RotateCcw size={12} strokeWidth={2.2} /></button>
+              <button class="btn btn-icon btn-delete" title="Delete" aria-label="Delete transcript" onclick={() => removeHistory(h.id)}><Trash2 size={12} strokeWidth={2} /></button>
+            </span>
+          </div>
+        {/each}
       </div>
     {/if}
 
@@ -426,7 +591,7 @@
         </div>
         <div class="segmented">
           <button
-            class="seg-btn {backend === 'groq' ? 'is-active' : ''}"
+            class="seg-btn {backend === 'groq' ? 'is-active' : ''}" aria-pressed={backend === "groq"}
             onclick={() => (backend = "groq")}
           >
             <Cloud size={14} strokeWidth={2} />
@@ -434,7 +599,7 @@
             <em>cloud</em>
           </button>
           <button
-            class="seg-btn {backend === 'local' ? 'is-active' : ''}"
+            class="seg-btn {backend === 'local' ? 'is-active' : ''}" aria-pressed={backend === "local"}
             onclick={() => (backend = "local")}
           >
             <HardDrive size={14} strokeWidth={2} />
@@ -445,7 +610,7 @@
       </div>
 
       {#if backend === "groq"}
-        <div class="setting-block">
+        <div class="setting-block alt">
           <div class="block-head">
             <span class="block-title"><KeyRound size={12} strokeWidth={2.2} /> Groq API key</span>
             <a class="block-link" href="https://console.groq.com/keys" target="_blank" rel="noreferrer">Get one ↗</a>
@@ -553,16 +718,14 @@
           <span class="block-title"><Globe size={12} strokeWidth={2.2} /> Language</span>
           <span class="block-hint">Blank = auto-detect</span>
         </div>
-        <input
-          type="text"
-          bind:value={language}
-          placeholder="en, fr, de…"
-          maxlength="5"
-          class="input"
-        />
+        <select bind:value={language} class="input" aria-label="Language">
+          {#each LANGUAGES as [code, label]}
+            <option value={code}>{label}{code ? ` (${code})` : ""}</option>
+          {/each}
+        </select>
       </div>
 
-      <div class="setting-block">
+      <div class="setting-block alt">
         <div class="block-head">
           <span class="block-title"><Wand2 size={12} strokeWidth={2.2} /> Smart cleanup</span>
           <span class="block-hint">Polish transcripts with AI</span>
@@ -571,6 +734,7 @@
           type="button"
           class="cleanup-toggle"
           class:is-on={cleanupEnabled}
+          role="switch" aria-checked={cleanupEnabled}
           onclick={() => (cleanupEnabled = !cleanupEnabled)}
           disabled={!apiKey}
           title={apiKey ? "Toggle smart cleanup" : "Add a Groq API key to enable cleanup"}
@@ -582,12 +746,66 @@
             <span class="cleanup-toggle-sub">
               {apiKey
                 ? "Removes um/uh/like, fixes typos, adds punctuation."
-                : "Requires a Groq API key (uses llama-3.3-70b)."}
+                : "Requires a Groq API key."}
             </span>
           </div>
           <span class="switch" aria-hidden="true">
             <span class="switch-knob"></span>
           </span>
+        </button>
+        {#if cleanupEnabled}
+          <select bind:value={cleanupStyle} class="input" aria-label="Cleanup style">
+            <option value="polished">Polished transcript</option>
+            <option value="meeting">Meeting notes</option>
+            <option value="email">Email draft</option>
+            <option value="code">Code / ticket note</option>
+            <option value="custom">Custom prompt…</option>
+          </select>
+          {#if cleanupStyle === "custom"}
+            <textarea bind:value={customPrompt} class="input" rows="3" placeholder="Instructions for the cleanup model…" aria-label="Custom cleanup prompt"></textarea>
+          {/if}
+        {/if}
+      </div>
+
+      <div class="setting-block">
+        <div class="block-head">
+          <span class="block-title"><Mic size={12} strokeWidth={2.2} /> Audio</span>
+          <span class="block-hint">Microphone & sensitivity</span>
+        </div>
+        <select bind:value={micDevice} class="input" aria-label="Microphone">
+          <option value="">Default microphone</option>
+          {#each devices as d}<option value={d}>{d}</option>{/each}
+        </select>
+        <div class="mic-test">
+          <button class="btn btn-ghost" onclick={testMic} disabled={testingMic || status === "recording"}>
+            {testingMic ? "Listening… speak now" : "Test microphone"}
+          </button>
+          <div class="meter" aria-hidden="true"><div class="meter-fill" style="width: {levelPct}%"></div></div>
+        </div>
+        <div class="slider-label">Noise gate <span>{Math.round(noiseGate * 1000) / 10}%</span></div>
+        <input type="range" min="0" max="0.05" step="0.001" bind:value={noiseGate} aria-label="Noise gate" />
+        <div class="slider-label">Silence trim <span>{Math.round(vadThreshold * 1000) / 10}%</span></div>
+        <input type="range" min="0" max="0.1" step="0.005" bind:value={vadThreshold} aria-label="Silence trim threshold" />
+      </div>
+
+      <div class="setting-block alt">
+        <div class="block-head">
+          <span class="block-title"><Sparkles size={12} strokeWidth={2.2} /> Startup & clipboard</span>
+          <span class="block-hint">Background behaviour</span>
+        </div>
+        <button type="button" class="cleanup-toggle" class:is-on={autostartEnabled} role="switch" aria-checked={autostartEnabled} onclick={toggleAutostart}>
+          <div class="cleanup-toggle-text">
+            <span class="cleanup-toggle-title">{autostartEnabled ? "Launch at login — on" : "Launch at login — off"}</span>
+            <span class="cleanup-toggle-sub">Yap starts hidden in the tray when you log in.</span>
+          </div>
+          <span class="switch" aria-hidden="true"><span class="switch-knob"></span></span>
+        </button>
+        <button type="button" class="cleanup-toggle" class:is-on={restoreClipboard} role="switch" aria-checked={restoreClipboard} onclick={() => (restoreClipboard = !restoreClipboard)}>
+          <div class="cleanup-toggle-text">
+            <span class="cleanup-toggle-title">{restoreClipboard ? "Restore previous clipboard — on" : "Restore previous clipboard — off"}</span>
+            <span class="cleanup-toggle-sub">Your copied text comes back after dictation pastes.</span>
+          </div>
+          <span class="switch" aria-hidden="true"><span class="switch-knob"></span></span>
         </button>
       </div>
 
@@ -601,6 +819,7 @@
           class="input hotkey-capture"
           class:is-capturing={capturingHotkey}
           onclick={startCapture}
+          onfocusout={() => (capturingHotkey = false)}
           title="Click, then press your shortcut"
         >
           {#if capturingHotkey}
@@ -616,14 +835,14 @@
         </button>
         <div class="segmented" style="margin-top: 10px;">
           <button
-            class="seg-btn {hotkeyMode === 'toggle' ? 'is-active' : ''}"
+            class="seg-btn {hotkeyMode === 'toggle' ? 'is-active' : ''}" aria-pressed={hotkeyMode === "toggle"}
             onclick={() => (hotkeyMode = "toggle")}
           >
             <span>Tap</span>
             <em>press to start / stop</em>
           </button>
           <button
-            class="seg-btn {hotkeyMode === 'hold' ? 'is-active' : ''}"
+            class="seg-btn {hotkeyMode === 'hold' ? 'is-active' : ''}" aria-pressed={hotkeyMode === "hold"}
             onclick={() => (hotkeyMode = "hold")}
           >
             <span>Hold</span>
@@ -640,11 +859,7 @@
       {/if}
 
       <div class="settings-actions">
-        <button class="btn btn-secondary" onclick={() => (showSettings = false)}>Cancel</button>
-        <button class="btn btn-primary" onclick={saveSettings}>
-          <Check size={13} strokeWidth={2.4} />
-          Save changes
-        </button>
+        <span class="saved-hint"><Check size={13} strokeWidth={2.4} /> Changes save automatically</span>
       </div>
     </section>
   {/if}
@@ -653,20 +868,6 @@
 </main>
 
 <style>
-  :global(:root) {
-    --ink: #231e17;
-    --ink-2: #2e2820;
-    --yellow: #fcf300;
-    --yellow-soft: #fff96b;
-    --blue: #058ed9;
-    --blue-soft: #5dc1f1;
-    --warm: #a39a92;
-    --warm-soft: #d8d2cb;
-    --font-display: 'Cherry Bomb One', 'Poppins', system-ui, sans-serif;
-    --font-sans: 'Poppins', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-    --bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
-    --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  }
 
   :global(html, body) {
     margin: 0;
@@ -1139,9 +1340,7 @@
     border-radius: 18px;
     animation: heroEnter 0.55s var(--bounce) both;
   }
-  .setting-block:nth-of-type(2) { background: var(--yellow); border-color: var(--yellow); }
-  .setting-block:nth-of-type(3) { background: white; border-color: white; }
-  .setting-block:nth-of-type(4) { background: var(--yellow); border-color: var(--yellow); }
+  .setting-block.alt { background: var(--yellow); border-color: var(--yellow); }
   .setting-block:nth-of-type(1) { animation-delay: 0.02s; }
   .setting-block:nth-of-type(2) { animation-delay: 0.07s; }
   .setting-block:nth-of-type(3) { animation-delay: 0.12s; }
@@ -1449,6 +1648,25 @@
     justify-content: flex-end;
     padding-top: 6px;
   }
+
+  /* New UI pieces */
+  .onboard-steps { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+  .onboard-steps .step { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink); opacity: 0.75; }
+  .onboard-steps .step.done { opacity: 1; font-weight: 700; }
+  .transcript-actions { display: flex; gap: 8px; }
+  .history { display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; background: white; border: 3px solid white; border-radius: 16px; animation: heroEnter 0.6s var(--bounce); }
+  .history .transcript-label { display: inline-flex; align-items: center; gap: 7px; }
+  .history-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 2px dashed rgba(35,30,23,0.18); }
+  .history-text { flex: 1; min-width: 0; font-size: 13px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .history-actions { display: inline-flex; gap: 5px; flex-shrink: 0; }
+  .mic-test { display: flex; align-items: center; gap: 12px; }
+  .meter { flex: 1; height: 14px; background: var(--warm-soft); border: 2.5px solid var(--ink); border-radius: 99px; overflow: hidden; }
+  .meter-fill { height: 100%; background: var(--blue); transition: width 0.08s linear; }
+  .slider-label { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 700; color: var(--ink); }
+  .slider-label span { font-variant-numeric: tabular-nums; opacity: 0.65; }
+  input[type="range"] { width: 100%; accent-color: var(--blue); }
+  textarea.input { resize: vertical; min-height: 64px; }
+  .saved-hint { display: inline-flex; align-items: center; gap: 7px; color: var(--yellow); font-size: 12.5px; font-weight: 700; opacity: 0.8; padding: 12px 4px; }
 
   /* Footer */
   .tray-hint {

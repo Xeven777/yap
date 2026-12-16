@@ -24,7 +24,7 @@
         "label": "pill",
         "url": "pill.html",
         "title": "",
-        "width": 260,
+        "width": 340,
         "height": 120,
         "decorations": false,
         "transparent": true,
@@ -35,7 +35,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost"
     }
   },
   "bundle": {

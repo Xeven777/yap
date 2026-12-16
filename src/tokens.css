@@ -1,0 +1,16 @@
+:root {
+  --ink: #231e17;
+  --ink-2: #2e2820;
+  --yellow: #fcf300;
+  --yellow-soft: #fff96b;
+  --blue: #058ed9;
+  --blue-soft: #5dc1f1;
+  --warm: #a39a92;
+  --warm-soft: #d8d2cb;
+  --red: #ff5b5b;
+  --white: #ffffff;
+  --font-display: 'Cherry Bomb One', 'Poppins', system-ui, sans-serif;
+  --font-sans: 'Poppins', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}

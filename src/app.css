@@ -14,3 +14,15 @@ body {
     radial-gradient(circle at 1px 1px, rgba(252, 243, 0, 0.10) 1.2px, transparent 0);
   background-size: 20px 20px;
 }
+
+:focus-visible {
+  outline: 3px solid var(--blue);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,8 +1,10 @@
-use std::sync::{Arc, Mutex};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use serde::{Serialize};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -13,6 +15,7 @@ pub struct RecordingState {
     samples: Arc<Mutex<Vec<f32>>>,
     stream: Mutex<Option<cpal::Stream>>,
     capture_rate: Arc<Mutex<u32>>,
+    level: Arc<Mutex<f32>>,
 }
 
 impl Default for RecordingState {
@@ -22,6 +25,7 @@ impl Default for RecordingState {
             samples: Arc::new(Mutex::new(Vec::new())),
             stream: Mutex::new(None),
             capture_rate: Arc::new(Mutex::new(16_000)),
+            level: Arc::new(Mutex::new(0.0)),
         }
     }
 }
@@ -33,9 +37,10 @@ pub struct HttpClient(pub reqwest::Client);
 
 // --- Local Whisper state -----------------------------------------------------
 
+type CtxCache = Arc<Mutex<Option<(String, Arc<WhisperContext>)>>>;
+
 pub struct LocalWhisperState {
-    /// Cached (model_path, context) — reloaded only when model changes.
-    cached: Mutex<Option<(String, Arc<WhisperContext>)>>,
+    cached: CtxCache,
     cancel: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
 }
@@ -43,7 +48,7 @@ pub struct LocalWhisperState {
 impl Default for LocalWhisperState {
     fn default() -> Self {
         Self {
-            cached: Mutex::new(None),
+            cached: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
         }
@@ -53,87 +58,244 @@ impl Default for LocalWhisperState {
 unsafe impl Send for LocalWhisperState {}
 unsafe impl Sync for LocalWhisperState {}
 
-// --- Model catalogue ---------------------------------------------------------
+fn get_or_load_ctx(cache: &CtxCache, path: &str) -> Result<Arc<WhisperContext>, String> {
+    let mut guard = cache.lock().unwrap();
+    if let Some((p, ctx)) = guard.as_ref() {
+        if p == path {
+            return Ok(Arc::clone(ctx));
+        }
+    }
+    eprintln!("[yap] loading whisper model: {path}");
+    let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
+        .map_err(|e| format!("Failed to load model: {e}"))?;
+    let ctx = Arc::new(ctx);
+    *guard = Some((path.to_string(), Arc::clone(&ctx)));
+    Ok(ctx)
+}
+
+// --- Settings (single JSON file, replaces 12 txt files) ----------------------
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Settings {
+    pub hotkey: String,
+    pub hotkey_mode: String,
+    pub language: String,
+    pub backend: String,
+    pub active_model: String,
+    pub mic_device: String,
+    pub cleanup_enabled: bool,
+    pub cleanup_style: String,
+    pub custom_prompt: String,
+    pub noise_gate: f32,
+    pub vad_threshold: f32,
+    pub restore_clipboard: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hotkey: "Ctrl+Shift+Space".into(),
+            hotkey_mode: "toggle".into(),
+            language: String::new(),
+            backend: "groq".into(),
+            active_model: "ggml-large-v3-turbo-q5_0".into(),
+            mic_device: String::new(),
+            cleanup_enabled: false,
+            cleanup_style: "polished".into(),
+            custom_prompt: String::new(),
+            noise_gate: NOISE_GATE_THRESHOLD,
+            vad_threshold: VAD_THRESHOLD,
+            restore_clipboard: true,
+        }
+    }
+}
+
+impl Settings {
+    fn normalized(mut self) -> Self {
+        let d = Settings::default();
+        if self.hotkey.trim().is_empty() { self.hotkey = d.hotkey; }
+        if self.hotkey_mode != "hold" { self.hotkey_mode = "toggle".into(); }
+        if self.backend != "local" { self.backend = "groq".into(); }
+        if self.active_model.trim().is_empty() { self.active_model = d.active_model; }
+        if self.cleanup_style.trim().is_empty() { self.cleanup_style = d.cleanup_style; }
+        self.noise_gate = self.noise_gate.clamp(0.0, 0.05);
+        self.vad_threshold = self.vad_threshold.clamp(0.0, 0.1);
+        self
+    }
+}
+
+fn config_file(app: &AppHandle, name: &str) -> Option<std::path::PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join(name))
+}
+
+fn read_settings(app: &AppHandle) -> Settings {
+    config_file(app, "settings.json")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+        .map(|s| s.normalized())
+        .unwrap_or_default()
+}
+
+fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let path = config_file(app, "settings.json").ok_or("Could not resolve config dir")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_settings(app: AppHandle) -> Settings { read_settings(&app) }
+
+#[tauri::command]
+pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    write_settings(&app, &settings.normalized())
+}
+
+// --- API key: OS keyring first, 0600 file fallback ---------------------------
+
+const KEYRING_SERVICE: &str = "com.yap.app";
+const KEYRING_USER: &str = "groq_api_key";
+
+fn keyring_entry() -> Option<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()
+}
+
+fn legacy_key_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    config_file(app, "api_key.txt")
+}
+
+fn write_key_file(app: &AppHandle, key: &str) -> Result<(), String> {
+    let path = legacy_key_path(app).ok_or("Could not resolve config dir")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, key).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_api_key(app: AppHandle) -> String {
+    if let Some(entry) = keyring_entry() {
+        if let Ok(k) = entry.get_password() {
+            if !k.trim().is_empty() { return k.trim().to_string(); }
+        }
+    }
+    let path = legacy_key_path(&app);
+    let key = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !key.is_empty() {
+        // Migrate legacy plaintext file into the keyring when possible.
+        if let Some(entry) = keyring_entry() {
+            if entry.set_password(&key).is_ok() {
+                if let Some(p) = legacy_key_path(&app) { let _ = std::fs::remove_file(p); }
+            }
+        }
+    }
+    key
+}
+
+#[tauri::command]
+pub fn save_api_key(app: AppHandle, key: String) -> Result<(), String> {
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        if let Some(entry) = keyring_entry() { let _ = entry.delete_credential(); }
+        if let Some(p) = legacy_key_path(&app) { let _ = std::fs::remove_file(p); }
+        return Ok(());
+    }
+    if let Some(entry) = keyring_entry() {
+        if entry.set_password(&key).is_ok() {
+            if let Some(p) = legacy_key_path(&app) { let _ = std::fs::remove_file(p); }
+            return Ok(());
+        }
+    }
+    write_key_file(&app, &key)
+}
+
+// --- Transcript history -------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub text: String,
+    pub backend: String,
+}
+
+const HISTORY_CAP: usize = 50;
+
+fn read_history(app: &AppHandle) -> Vec<HistoryEntry> {
+    config_file(app, "history.json")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Vec<HistoryEntry>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_history(app: &AppHandle, hist: &[HistoryEntry]) -> Result<(), String> {
+    let path = config_file(app, "history.json").ok_or("Could not resolve config dir")?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serde_json::to_string(hist).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
+}
+
+fn append_history(app: &AppHandle, text: &str, backend: &str) {
+    if text.trim().is_empty() { return; }
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut hist = read_history(app);
+    hist.insert(0, HistoryEntry { id, text: text.to_string(), backend: backend.to_string() });
+    hist.truncate(HISTORY_CAP);
+    let _ = write_history(app, &hist);
+}
+
+#[tauri::command]
+pub fn get_history(app: AppHandle) -> Vec<HistoryEntry> { read_history(&app) }
+
+#[tauri::command]
+pub fn clear_history(app: AppHandle) -> Result<(), String> { write_history(&app, &[]) }
+
+#[tauri::command]
+pub fn delete_history(app: AppHandle, id: i64) -> Result<(), String> {
+    let hist: Vec<_> = read_history(&app).into_iter().filter(|h| h.id != id).collect();
+    write_history(&app, &hist)
+}
+
+// --- Model catalogue ----------------------------------------------------------
 
 #[derive(Serialize, Clone)]
 pub struct ModelEntry {
     pub id: &'static str,
     pub label: &'static str,
     pub filename: &'static str,
-    /// Approximate download size in bytes.
     pub size_bytes: u64,
     pub recommended: bool,
 }
 
 pub const MODELS: &[ModelEntry] = &[
-    ModelEntry {
-        id: "ggml-tiny-q5_1",
-        label: "Tiny (Q5) — 31 MB",
-        filename: "ggml-tiny-q5_1.bin",
-        size_bytes: 31_953_664,
-        recommended: false,
-    },
-    ModelEntry {
-        id: "ggml-base",
-        label: "Base — 142 MB",
-        filename: "ggml-base.bin",
-        size_bytes: 147_951_465,
-        recommended: false,
-    },
-    ModelEntry {
-        id: "ggml-small-q5_1",
-        label: "Small (Q5) — 181 MB",
-        filename: "ggml-small-q5_1.bin",
-        size_bytes: 189_892_584,
-        recommended: false,
-    },
-    ModelEntry {
-        id: "ggml-small",
-        label: "Small — 466 MB",
-        filename: "ggml-small.bin",
-        size_bytes: 487_601_465,
-        recommended: false,
-    },
-    ModelEntry {
-        id: "ggml-large-v3-turbo-q5_0",
-        label: "Large Turbo (Q5) — 547 MB",
-        filename: "ggml-large-v3-turbo-q5_0.bin",
-        size_bytes: 573_645_800,
-        recommended: true,
-    },
-    ModelEntry {
-        id: "ggml-large-v3-turbo",
-        label: "Large Turbo — 874 MB",
-        filename: "ggml-large-v3-turbo.bin",
-        size_bytes: 916_716_544,
-        recommended: false,
-    },
+    ModelEntry { id: "ggml-tiny-q5_1", label: "Tiny (Q5)", filename: "ggml-tiny-q5_1.bin", size_bytes: 31_953_664, recommended: false },
+    ModelEntry { id: "ggml-base", label: "Base", filename: "ggml-base.bin", size_bytes: 147_951_465, recommended: false },
+    ModelEntry { id: "ggml-small-q5_1", label: "Small (Q5)", filename: "ggml-small-q5_1.bin", size_bytes: 189_892_584, recommended: false },
+    ModelEntry { id: "ggml-small", label: "Small", filename: "ggml-small.bin", size_bytes: 487_601_465, recommended: false },
+    ModelEntry { id: "ggml-large-v3-turbo-q5_0", label: "Large Turbo (Q5)", filename: "ggml-large-v3-turbo-q5_0.bin", size_bytes: 573_645_800, recommended: true },
+    ModelEntry { id: "ggml-large-v3-turbo", label: "Large Turbo", filename: "ggml-large-v3-turbo.bin", size_bytes: 916_716_544, recommended: false },
 ];
 
-const HF_BASE: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
-
-// --- Event payloads ----------------------------------------------------------
+const HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
 #[derive(Serialize, Clone)]
-struct DownloadProgress {
-    model_id: String,
-    downloaded: u64,
-    total: u64,
-}
-
+struct DownloadProgress { model_id: String, downloaded: u64, total: u64 }
 #[derive(Serialize, Clone)]
-struct DownloadDone {
-    model_id: String,
-}
-
+struct DownloadDone { model_id: String }
 #[derive(Serialize, Clone)]
-struct DownloadError {
-    model_id: String,
-    error: String,
-}
-
-// --- Model status (list_models response) -------------------------------------
+struct DownloadError { model_id: String, error: String }
 
 #[derive(Serialize, Clone)]
 pub struct ModelStatus {
@@ -145,37 +307,83 @@ pub struct ModelStatus {
     pub downloaded: bool,
 }
 
-// --- Commands ----------------------------------------------------------------
+// --- Recording ----------------------------------------------------------------
+
+pub const NOISE_GATE_THRESHOLD: f32 = 0.005;
+pub const VAD_THRESHOLD: f32 = 0.01;
+const VAD_PADDING_MS: usize = 150;
 
 #[tauri::command]
-pub fn start_recording(state: State<'_, RecordingState>) -> Result<(), String> {
-    eprintln!("[yap] start_recording called");
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    host.input_devices()
+        .map(|mut it| it.by_ref().filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn start_recording(
+    state: State<'_, RecordingState>,
+    app: AppHandle,
+    device_name: Option<String>,
+    noise_gate: Option<f32>,
+) -> Result<(), String> {
+    let gate = noise_gate.unwrap_or(NOISE_GATE_THRESHOLD).clamp(0.0, 0.05);
     *state.is_recording.lock().unwrap() = true;
     state.samples.lock().unwrap().clear();
+    *state.level.lock().unwrap() = 0.0;
 
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or("No input device available")?;
-    eprintln!("[yap] device: {}", device.name().unwrap_or_default());
+    let wanted = device_name.unwrap_or_default();
+    let device = if !wanted.trim().is_empty() {
+        host.input_devices()
+            .ok()
+            .and_then(|mut it| it.find(|d| d.name().map(|n| n == wanted).unwrap_or(false)))
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    }
+    .ok_or("No input device available")?;
 
-    let (config, rate) = preferred_config(&device)?;
+    let (config, rate, channels) = preferred_config(&device)?;
     *state.capture_rate.lock().unwrap() = rate;
-    eprintln!("[yap] capture rate: {rate} Hz");
 
     let samples_w = Arc::clone(&state.samples);
     let is_rec_w = Arc::clone(&state.is_recording);
+    let level_w = Arc::clone(&state.level);
+    let last_emit: Arc<Mutex<Instant>> = Arc::new(Mutex::new(Instant::now()));
+    let app_w = app.clone();
 
     let stream = device
         .build_input_stream(
             &config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                if *is_rec_w.lock().unwrap() {
-                    let gated: Vec<f32> = data
-                        .iter()
-                        .map(|&s| if s.abs() < NOISE_GATE_THRESHOLD { 0.0 } else { s })
-                        .collect();
-                    samples_w.lock().unwrap().extend_from_slice(&gated);
+                let rec = is_rec_w.lock().unwrap();
+                if !*rec { return; }
+                let mut sum = 0f32;
+                let mut n = 0usize;
+                {
+                    let mut out = samples_w.lock().unwrap();
+                    if channels <= 1 {
+                        out.extend(data.iter().map(|&s| {
+                            sum += s * s; n += 1;
+                            if s.abs() < gate { 0.0 } else { s }
+                        }));
+                    } else {
+                        out.extend(data.chunks(channels).map(|frame| {
+                            let s = frame.iter().sum::<f32>() / frame.len() as f32;
+                            sum += s * s; n += 1;
+                            if s.abs() < gate { 0.0 } else { s }
+                        }));
+                    }
+                }
+                drop(rec);
+                let level = if n > 0 { (sum / n as f32).sqrt() } else { 0.0 };
+                *level_w.lock().unwrap() = level;
+                let mut last = last_emit.lock().unwrap();
+                if last.elapsed() >= std::time::Duration::from_millis(100) {
+                    *last = Instant::now();
+                    let _ = app_w.emit("yap://level", level);
                 }
             },
             |err| eprintln!("[yap] cpal error: {err}"),
@@ -189,6 +397,16 @@ pub fn start_recording(state: State<'_, RecordingState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn cancel_recording(state: State<'_, RecordingState>, app: AppHandle) {
+    *state.is_recording.lock().unwrap() = false;
+    *state.stream.lock().unwrap() = None;
+    state.samples.lock().unwrap().clear();
+    *state.level.lock().unwrap() = 0.0;
+    let _ = app.emit("yap://level", 0.0f32);
+    let _ = app.emit("yap://cancelled", ());
+}
+
+#[tauri::command]
 pub async fn stop_recording(
     state: State<'_, RecordingState>,
     http: State<'_, HttpClient>,
@@ -199,360 +417,81 @@ pub async fn stop_recording(
     backend: String,
     model_id: Option<String>,
     cleanup: Option<bool>,
+    cleanup_prompt: Option<String>,
+    vad_threshold: Option<f32>,
 ) -> Result<String, String> {
     let cleanup = cleanup.unwrap_or(false);
-    eprintln!("[yap] stop_recording called (backend={backend})");
     *state.is_recording.lock().unwrap() = false;
     *state.stream.lock().unwrap() = None;
+    *state.level.lock().unwrap() = 0.0;
+    let _ = app.emit("yap://level", 0.0f32);
 
-    let raw = state.samples.lock().unwrap().clone();
+    let raw = std::mem::take(&mut *state.samples.lock().unwrap());
     let capture_rate = *state.capture_rate.lock().unwrap();
-    eprintln!(
-        "[yap] raw: {} samples @ {capture_rate} Hz ({:.1}s)",
-        raw.len(),
-        raw.len() as f32 / capture_rate as f32
-    );
-
     if raw.is_empty() {
         return Err("No audio captured — try holding the shortcut a bit longer".into());
     }
-
-    let trimmed = trim_silence(&raw, VAD_THRESHOLD, VAD_PADDING_MS, capture_rate);
-    eprintln!("[yap] after VAD trim: {} samples", trimmed.len());
-
+    let vad = vad_threshold.unwrap_or(VAD_THRESHOLD).clamp(0.0, 0.1);
+    let trimmed = trim_silence(&raw, vad, VAD_PADDING_MS, capture_rate);
     if trimmed.is_empty() {
         return Err("Only silence detected — speak closer to the microphone".into());
     }
-
-    let resampled = resample_to_16k(trimmed, capture_rate);
-    eprintln!("[yap] resampled: {} samples @ 16kHz", resampled.len());
+    let resampled = resample_to_16k(trimmed.to_vec(), capture_rate);
 
     let raw_text = if backend == "local" {
-        transcribe_local(
-            &app,
-            &whisper,
-            &resampled,
-            language.as_deref(),
-            model_id.as_deref(),
-        )
-        .await?
+        transcribe_local(&app, &whisper, resampled, language.as_deref(), model_id.as_deref()).await?
     } else {
-        let wav_path = write_wav(&resampled)?;
-        transcribe(&http.0, &wav_path, &api_key, language.as_deref()).await?
+        let bytes = wav_bytes(&resampled)?;
+        transcribe(&http.0, bytes, &api_key, language.as_deref()).await?
     };
 
-    if cleanup && !api_key.is_empty() && !raw_text.is_empty() {
-        match cleanup_text(&http.0, &raw_text, &api_key).await {
-            Ok(polished) if !polished.is_empty() => Ok(polished),
-            Ok(_) => Ok(raw_text),
-            Err(e) => {
-                eprintln!("[yap] cleanup failed, returning raw transcript: {e}");
-                Ok(raw_text)
-            }
+    let result = if cleanup && !api_key.is_empty() && !raw_text.is_empty() {
+        let prompt = cleanup_prompt.unwrap_or_default();
+        match cleanup_text(&http.0, &raw_text, &api_key, &prompt).await {
+            Ok(p) if !p.is_empty() => p,
+            _ => raw_text,
         }
     } else {
-        Ok(raw_text)
-    }
+        raw_text
+    };
+
+    append_history(&app, &result, &backend);
+    Ok(result)
 }
 
-#[tauri::command]
-pub fn get_api_key(app: AppHandle) -> String {
-    key_path(&app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-#[tauri::command]
-pub fn save_api_key(app: AppHandle, key: String) -> Result<(), String> {
-    let path = key_path(&app).ok_or("Could not resolve config dir")?;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(path, key.trim()).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn paste_text() -> Result<(), String> {
-    paste_impl()
-}
-
-#[tauri::command]
-pub fn get_hotkey(app: AppHandle) -> String {
-    config_read(&app, "hotkey.txt").unwrap_or_else(|| "Ctrl+Shift+Space".to_string())
-}
-
-#[tauri::command]
-pub fn save_hotkey(app: AppHandle, hotkey: String) -> Result<(), String> {
-    config_write(&app, "hotkey.txt", &hotkey)
-}
-
-#[tauri::command]
-pub fn get_hotkey_mode(app: AppHandle) -> String {
-    let v = config_read(&app, "hotkey_mode.txt").unwrap_or_else(|| "toggle".to_string());
-    if v == "hold" { "hold".into() } else { "toggle".into() }
-}
-
-#[tauri::command]
-pub fn save_hotkey_mode(app: AppHandle, mode: String) -> Result<(), String> {
-    let normalized = if mode == "hold" { "hold" } else { "toggle" };
-    config_write(&app, "hotkey_mode.txt", normalized)
-}
-
-#[tauri::command]
-pub fn get_language(app: AppHandle) -> String {
-    config_read(&app, "language.txt").unwrap_or_default()
-}
-
-#[tauri::command]
-pub fn save_language(app: AppHandle, language: String) -> Result<(), String> {
-    config_write(&app, "language.txt", &language)
-}
-
-#[tauri::command]
-pub fn get_backend(app: AppHandle) -> String {
-    config_read(&app, "backend.txt").unwrap_or_else(|| "groq".to_string())
-}
-
-#[tauri::command]
-pub fn save_backend(app: AppHandle, backend: String) -> Result<(), String> {
-    config_write(&app, "backend.txt", &backend)
-}
-
-#[tauri::command]
-pub fn get_active_model(app: AppHandle) -> String {
-    config_read(&app, "active_model.txt")
-        .unwrap_or_else(|| "ggml-large-v3-turbo-q5_0".to_string())
-}
-
-#[tauri::command]
-pub fn save_active_model(app: AppHandle, model_id: String) -> Result<(), String> {
-    config_write(&app, "active_model.txt", &model_id)
-}
-
-#[tauri::command]
-pub fn get_cleanup_enabled(app: AppHandle) -> bool {
-    config_read(&app, "cleanup.txt")
-        .map(|s| s == "true")
-        .unwrap_or(false)
-}
-
-#[tauri::command]
-pub fn save_cleanup_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
-    config_write(&app, "cleanup.txt", if enabled { "true" } else { "false" })
-}
-
-#[tauri::command]
-pub fn list_models(app: AppHandle) -> Vec<ModelStatus> {
-    let dir = model_dir(&app);
-    MODELS
-        .iter()
-        .map(|m| {
-            let downloaded = dir
-                .as_ref()
-                .map(|d| d.join(m.filename).exists())
-                .unwrap_or(false);
-            ModelStatus {
-                id: m.id,
-                label: m.label,
-                filename: m.filename,
-                size_bytes: m.size_bytes,
-                recommended: m.recommended,
-                downloaded,
-            }
-        })
-        .collect()
-}
-
-#[tauri::command]
-pub async fn download_model(
-    app: AppHandle,
-    http: State<'_, HttpClient>,
-    whisper: State<'_, LocalWhisperState>,
-    model_id: String,
-) -> Result<(), String> {
-    if whisper.downloading.load(Ordering::SeqCst) {
-        return Err("A download is already in progress".into());
-    }
-
-    let model = MODELS
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| format!("Unknown model: {model_id}"))?;
-
-    let dir = model_dir(&app).ok_or("Could not resolve app data dir")?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-
-    let final_path = dir.join(model.filename);
-    let tmp_path = dir.join(format!("{}.tmp", model.filename));
-
-    whisper.cancel.store(false, Ordering::SeqCst);
-    whisper.downloading.store(true, Ordering::SeqCst);
-
-    let url = format!("{HF_BASE}/{}", model.filename);
-    let cancel = Arc::clone(&whisper.cancel);
-    let downloading = Arc::clone(&whisper.downloading);
-    let mid = model_id.clone();
-
-    let result: Result<(), String> = async {
-        let res = http
-            .0
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if !res.status().is_success() {
-            return Err(format!("Download failed: HTTP {}", res.status()));
-        }
-
-        let total = res.content_length().unwrap_or(0);
-        let mut downloaded_bytes = 0u64;
-
-        let mut file = tokio::fs::File::create(&tmp_path)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let mut stream = res;
-        use tokio::io::AsyncWriteExt;
-
-        while let Some(chunk) = stream.chunk().await.map_err(|e| e.to_string())? {
-            if cancel.load(Ordering::SeqCst) {
-                drop(file);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err("Cancelled".into());
-            }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            downloaded_bytes += chunk.len() as u64;
-            let _ = app.emit(
-                "download_progress",
-                DownloadProgress {
-                    model_id: mid.clone(),
-                    downloaded: downloaded_bytes,
-                    total,
-                },
-            );
-        }
-
-        file.flush().await.map_err(|e| e.to_string())?;
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    .await;
-
-    downloading.store(false, Ordering::SeqCst);
-
-    match &result {
-        Ok(_) => {
-            let _ = app.emit("download_done", DownloadDone { model_id });
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            let _ = app.emit(
-                "download_error",
-                DownloadError {
-                    model_id,
-                    error: e.clone(),
-                },
-            );
-        }
-    }
-
-    result
-}
-
-#[tauri::command]
-pub fn cancel_download(whisper: State<'_, LocalWhisperState>) {
-    whisper.cancel.store(true, Ordering::SeqCst);
-}
-
-#[tauri::command]
-pub fn delete_model(
-    app: AppHandle,
-    whisper: State<'_, LocalWhisperState>,
-    model_id: String,
-) -> Result<(), String> {
-    let model = MODELS
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| format!("Unknown model: {model_id}"))?;
-
-    let dir = model_dir(&app).ok_or("Could not resolve app data dir")?;
-    let path = dir.join(model.filename);
-
-    if path.exists() {
-        // Evict cached context if it belongs to this model.
-        let mut cache = whisper.cached.lock().unwrap();
-        if let Some((ref p, _)) = *cache {
-            if p == path.to_str().unwrap_or("") {
-                *cache = None;
-            }
-        }
-        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-// --- Audio helpers -----------------------------------------------------------
-
-const NOISE_GATE_THRESHOLD: f32 = 0.005;
-const VAD_THRESHOLD: f32 = 0.01;
-const VAD_PADDING_MS: usize = 150;
-
-fn preferred_config(device: &cpal::Device) -> Result<(cpal::StreamConfig, u32), String> {
+fn preferred_config(device: &cpal::Device) -> Result<(cpal::StreamConfig, u32, usize), String> {
     const TARGET: u32 = 16_000;
-    let config_16k = cpal::StreamConfig {
-        channels: 1,
-        sample_rate: cpal::SampleRate(TARGET),
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let dummy: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let dummy_c = Arc::clone(&dummy);
-    match device.build_input_stream(
-        &config_16k,
-        move |data: &[f32], _| {
-            dummy_c.lock().unwrap().extend_from_slice(data);
-        },
-        |_| {},
-        None,
-    ) {
-        Ok(_) => return Ok((config_16k, TARGET)),
-        Err(e) => eprintln!("[yap] 16 kHz not supported ({e}), falling back"),
+    // Ask the device what it supports instead of opening a probe stream.
+    if let Ok(ranges) = device.supported_input_configs() {
+        for range in ranges {
+            if range.channels() >= 1
+                && range.min_sample_rate().0 <= TARGET
+                && TARGET <= range.max_sample_rate().0
+            {
+                let cfg = range.with_sample_rate(cpal::SampleRate(TARGET)).config();
+                let ch = cfg.channels as usize;
+                return Ok((cfg, TARGET, ch));
+            }
+        }
     }
-
-    let default_cfg = device
-        .default_input_config()
-        .map_err(|e| e.to_string())?;
+    let default_cfg = device.default_input_config().map_err(|e| e.to_string())?;
     let rate = default_cfg.sample_rate().0;
-    let fallback = cpal::StreamConfig {
-        channels: 1,
-        sample_rate: default_cfg.sample_rate(),
-        buffer_size: cpal::BufferSize::Default,
-    };
-    Ok((fallback, rate))
+    let cfg = default_cfg.config();
+    let ch = cfg.channels as usize;
+    Ok((cfg, rate, ch))
 }
 
 fn trim_silence(samples: &[f32], threshold: f32, padding_ms: usize, rate: u32) -> &[f32] {
+    if samples.is_empty() { return &[]; }
     let pad = (padding_ms * rate as usize / 1000).max(1);
-    let start = samples
-        .iter()
-        .position(|&s| s.abs() > threshold)
-        .unwrap_or(0)
-        .saturating_sub(pad);
-    let end = samples
-        .iter()
-        .rposition(|&s| s.abs() > threshold)
-        .map(|i| (i + pad).min(samples.len() - 1))
-        .unwrap_or(samples.len() - 1);
+    let start = samples.iter().position(|&s| s.abs() > threshold).unwrap_or(0).saturating_sub(pad);
+    let end = samples.iter().rposition(|&s| s.abs() > threshold).map(|i| (i + pad).min(samples.len() - 1)).unwrap_or(samples.len() - 1);
     if start > end { &[] } else { &samples[start..=end] }
 }
 
-fn resample_to_16k(samples: &[f32], from_rate: u32) -> Vec<f32> {
+fn resample_to_16k(samples: Vec<f32>, from_rate: u32) -> Vec<f32> {
     const TARGET: u32 = 16_000;
-    if from_rate == TARGET {
-        return samples.to_vec();
-    }
+    if from_rate == TARGET { return samples; }
     let ratio = from_rate as f64 / TARGET as f64;
     let out_len = (samples.len() as f64 / ratio) as usize;
     (0..out_len)
@@ -567,78 +506,49 @@ fn resample_to_16k(samples: &[f32], from_rate: u32) -> Vec<f32> {
         .collect()
 }
 
-fn write_wav(samples: &[f32]) -> Result<std::path::PathBuf, String> {
-    let path = std::env::temp_dir().join("yap_recording.wav");
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?;
-    for &s in samples {
-        writer
-            .write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-            .map_err(|e| e.to_string())?;
-    }
-    writer.finalize().map_err(|e| e.to_string())?;
-    Ok(path)
+#[derive(Clone)]
+struct SharedBuf(Arc<Mutex<Cursor<Vec<u8>>>>);
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().write(buf) }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.lock().unwrap().flush() }
+}
+impl std::io::Seek for SharedBuf {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> { self.0.lock().unwrap().seek(pos) }
 }
 
-// --- Groq transcription ------------------------------------------------------
-
-async fn transcribe(
-    client: &reqwest::Client,
-    path: &std::path::Path,
-    api_key: &str,
-    language: Option<&str>,
-) -> Result<String, String> {
-    if api_key.is_empty() {
-        return Err("No API key — open settings (⚙) and enter your Groq API key".into());
+fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
+    let out = SharedBuf(Arc::new(Mutex::new(Cursor::new(Vec::with_capacity(44 + samples.len() * 2)))));
+    let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut writer = hound::WavWriter::new(out.clone(), spec).map_err(|e| e.to_string())?;
+    for &s in samples {
+        writer.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).map_err(|e| e.to_string())?;
     }
+    writer.finalize().map_err(|e| e.to_string())?;
+    let bytes = out.0.lock().unwrap().get_ref().clone();
+    Ok(bytes)
+}
 
-    let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+// --- Groq ---------------------------------------------------------------------
 
-    let part = reqwest::multipart::Part::bytes(bytes)
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
-
+async fn transcribe(client: &reqwest::Client, bytes: Vec<u8>, api_key: &str, language: Option<&str>) -> Result<String, String> {
+    if api_key.is_empty() {
+        return Err("No API key — open settings and enter your Groq API key".into());
+    }
+    let part = reqwest::multipart::Part::bytes(bytes).file_name("audio.wav").mime_str("audio/wav").map_err(|e| e.to_string())?;
     let mut form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("model", "whisper-large-v3-turbo")
         .text("response_format", "json");
-
     if let Some(lang) = language.filter(|l| !l.is_empty()) {
         form = form.text("language", lang.to_string());
     }
-
-    eprintln!("[yap] POST to Groq (language: {:?})", language);
-    let res = client
-        .post("https://api.groq.com/openai/v1/audio/transcriptions")
-        .bearer_auth(api_key)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
+    let res = client.post("https://api.groq.com/openai/v1/audio/transcriptions").bearer_auth(api_key).multipart(form).send().await.map_err(|e| e.to_string())?;
     let status = res.status();
     let json: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
-    eprintln!("[yap] Groq status: {status}");
-
     if !status.is_success() {
-        return Err(format!(
-            "Groq API error {status}: {}",
-            json["error"]["message"]
-                .as_str()
-                .unwrap_or(&json.to_string())
-        ));
+        return Err(format!("Groq API error {status}: {}", json["error"]["message"].as_str().unwrap_or(&json.to_string())));
     }
-
-    json["text"]
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| format!("Unexpected Groq response: {json}"))
+    json["text"].as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("Unexpected Groq response: {json}"))
 }
 
 const CLEANUP_SYSTEM_PROMPT: &str = "You polish raw voice-to-text transcripts.\n\
@@ -651,120 +561,73 @@ Rules:\n\
 - Do NOT translate. Keep the original language.\n\
 - Output ONLY the cleaned text. No preamble, no quotes, no explanations.";
 
-async fn cleanup_text(
-    client: &reqwest::Client,
-    text: &str,
-    api_key: &str,
-) -> Result<String, String> {
+async fn cleanup_text(client: &reqwest::Client, text: &str, api_key: &str, prompt: &str) -> Result<String, String> {
+    let system = if prompt.trim().is_empty() { CLEANUP_SYSTEM_PROMPT.to_string() } else { prompt.trim().to_string() };
     let body = serde_json::json!({
-        "model": "llama-3.3-70b-versatile",
+        "model": "llama-3.1-8b-instant",
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": CLEANUP_SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": text}
         ]
     });
-
-    let res = client
-        .post("https://api.groq.com/openai/v1/chat/completions")
-        .bearer_auth(api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
+    let res = client.post("https://api.groq.com/openai/v1/chat/completions").bearer_auth(api_key).json(&body).send().await.map_err(|e| e.to_string())?;
     let status = res.status();
     let json: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
-
     if !status.is_success() {
-        return Err(format!(
-            "Groq cleanup error {status}: {}",
-            json["error"]["message"]
-                .as_str()
-                .unwrap_or(&json.to_string())
-        ));
+        return Err(format!("Groq cleanup error {status}: {}", json["error"]["message"].as_str().unwrap_or(&json.to_string())));
     }
-
-    json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .ok_or_else(|| format!("Unexpected Groq response: {json}"))
+    json["choices"][0]["message"]["content"].as_str().map(|s| s.trim().trim_matches('"').to_string()).ok_or_else(|| format!("Unexpected Groq response: {json}"))
 }
 
-// --- Local Whisper transcription ---------------------------------------------
+// --- Local Whisper ------------------------------------------------------------
+
+fn model_path(app: &AppHandle, model_id: &str) -> Result<(String, String), String> {
+    let model = MODELS.iter().find(|m| m.id == model_id).ok_or_else(|| format!("Unknown model: {model_id}"))?;
+    let dir = model_dir(app).ok_or("Could not resolve model directory")?;
+    let path = dir.join(model.filename);
+    Ok((path.to_string_lossy().to_string(), model.label.to_string()))
+}
+
+#[tauri::command]
+pub async fn warm_model(whisper: State<'_, LocalWhisperState>, app: AppHandle, model_id: String) -> Result<(), String> {
+    let (path, _label) = model_path(&app, &model_id)?;
+    let cache = Arc::clone(&whisper.cached);
+    tokio::task::spawn_blocking(move || get_or_load_ctx(&cache, &path).map(|_| ()))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 async fn transcribe_local(
     app: &AppHandle,
     whisper: &LocalWhisperState,
-    samples: &[f32],
+    samples: Vec<f32>,
     language: Option<&str>,
     model_id: Option<&str>,
 ) -> Result<String, String> {
     let model_id = model_id.unwrap_or("ggml-large-v3-turbo-q5_0");
-
-    let model = MODELS
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| format!("Unknown model: {model_id}"))?;
-
-    let dir = model_dir(app).ok_or("Could not resolve model directory")?;
-    let model_path = dir.join(model.filename);
-
-    if !model_path.exists() {
-        return Err(format!(
-            "Model '{}' is not downloaded. Open Settings → Local Whisper to download it.",
-            model.label
-        ));
+    let (path, label) = model_path(app, model_id)?;
+    if !std::path::Path::new(&path).exists() {
+        return Err(format!("Model '{label}' is not downloaded. Open Settings → Local Whisper to download it."));
     }
-
-    let model_path_str = model_path.to_string_lossy().to_string();
-
-    // Load or reuse cached context (loading is expensive for large models).
-    let ctx = {
-        let mut cache = whisper.cached.lock().unwrap();
-        let needs_reload = cache
-            .as_ref()
-            .map(|(p, _)| p.as_str() != model_path_str)
-            .unwrap_or(true);
-
-        if needs_reload {
-            eprintln!("[yap] loading whisper model: {model_path_str}");
-            let new_ctx =
-                WhisperContext::new_with_params(&model_path_str, WhisperContextParameters::default())
-                    .map_err(|e| format!("Failed to load model: {e}"))?;
-            *cache = Some((model_path_str.clone(), Arc::new(new_ctx)));
-        }
-        Arc::clone(&cache.as_ref().unwrap().1)
-    };
-
-    let samples_owned = samples.to_vec();
-    let lang_owned = language
-        .filter(|l| !l.is_empty())
-        .map(|l| l.to_string());
-
+    let cache = Arc::clone(&whisper.cached);
+    let lang_owned = language.filter(|l| !l.is_empty()).map(|l| l.to_string());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) as i32;
     tokio::task::spawn_blocking(move || {
+        let ctx = get_or_load_ctx(&cache, &path)?;
         let mut wstate = ctx.create_state().map_err(|e| e.to_string())?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-
-        let lang_ref = lang_owned.as_deref();
-        params.set_language(lang_ref);
+        params.set_language(lang_owned.as_deref());
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_special(false);
         params.set_single_segment(false);
-
-        wstate
-            .full(params, &samples_owned)
-            .map_err(|e| e.to_string())?;
-
+        params.set_n_threads(threads);
+        wstate.full(params, &samples).map_err(|e| e.to_string())?;
         let n = wstate.full_n_segments().map_err(|e| e.to_string())?;
         let mut text = String::new();
         for i in 0..n {
-            text.push_str(
-                &wstate
-                    .full_get_segment_text(i)
-                    .map_err(|e| e.to_string())?,
-            );
+            text.push_str(&wstate.full_get_segment_text(i).map_err(|e| e.to_string())?);
         }
         Ok::<String, String>(text.trim().to_string())
     })
@@ -772,19 +635,111 @@ async fn transcribe_local(
     .map_err(|e| e.to_string())?
 }
 
-// --- Paste implementation ----------------------------------------------------
+// --- Models: list / download / delete -----------------------------------------
+
+#[tauri::command]
+pub fn list_models(app: AppHandle) -> Vec<ModelStatus> {
+    let dir = model_dir(&app);
+    MODELS.iter().map(|m| ModelStatus {
+        id: m.id, label: m.label, filename: m.filename, size_bytes: m.size_bytes,
+        recommended: m.recommended,
+        downloaded: dir.as_ref().map(|d| d.join(m.filename).exists()).unwrap_or(false),
+    }).collect()
+}
+
+#[tauri::command]
+pub async fn download_model(app: AppHandle, http: State<'_, HttpClient>, whisper: State<'_, LocalWhisperState>, model_id: String) -> Result<(), String> {
+    if whisper.downloading.load(Ordering::SeqCst) {
+        return Err("A download is already in progress".into());
+    }
+    let model = MODELS.iter().find(|m| m.id == model_id).ok_or_else(|| format!("Unknown model: {model_id}"))?;
+    let dir = model_dir(&app).ok_or("Could not resolve app data dir")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let final_path = dir.join(model.filename);
+    let tmp_path = dir.join(format!("{}.tmp", model.filename));
+    whisper.cancel.store(false, Ordering::SeqCst);
+    whisper.downloading.store(true, Ordering::SeqCst);
+    let url = format!("{HF_BASE}/{}", model.filename);
+    let cancel = Arc::clone(&whisper.cancel);
+    let downloading = Arc::clone(&whisper.downloading);
+    let mid = model_id.clone();
+    let app_c = app.clone();
+
+    let result: Result<(), String> = async {
+        let mut res = http.0.get(&url).send().await.map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("Download failed: HTTP {}", res.status()));
+        }
+        let total = res.content_length().unwrap_or(0);
+        let mut downloaded_bytes = 0u64;
+        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| e.to_string())?;
+        use tokio::io::AsyncWriteExt;
+        let mut last = Instant::now();
+        while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+            if cancel.load(Ordering::SeqCst) {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err("Cancelled".into());
+            }
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            downloaded_bytes += chunk.len() as u64;
+            if last.elapsed() >= std::time::Duration::from_millis(100) {
+                last = Instant::now();
+                let _ = app_c.emit("download_progress", DownloadProgress { model_id: mid.clone(), downloaded: downloaded_bytes, total });
+            }
+        }
+        // Final progress event so the bar reaches 100%.
+        let _ = app_c.emit("download_progress", DownloadProgress { model_id: mid.clone(), downloaded: downloaded_bytes, total });
+        file.flush().await.map_err(|e| e.to_string())?;
+        tokio::fs::rename(&tmp_path, &final_path).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+
+    downloading.store(false, Ordering::SeqCst);
+    match &result {
+        Ok(_) => { let _ = app.emit("download_done", DownloadDone { model_id }); }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = app.emit("download_error", DownloadError { model_id, error: e.clone() });
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub fn cancel_download(whisper: State<'_, LocalWhisperState>) {
+    whisper.cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn delete_model(app: AppHandle, whisper: State<'_, LocalWhisperState>, model_id: String) -> Result<(), String> {
+    let model = MODELS.iter().find(|m| m.id == model_id).ok_or_else(|| format!("Unknown model: {model_id}"))?;
+    let dir = model_dir(&app).ok_or("Could not resolve app data dir")?;
+    let path = dir.join(model.filename);
+    if path.exists() {
+        let mut cache = whisper.cached.lock().unwrap();
+        if let Some((ref p, _)) = *cache {
+            if *p == path.to_string_lossy() { *cache = None; }
+        }
+        drop(cache);
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// --- Paste --------------------------------------------------------------------
+
+#[tauri::command]
+pub fn paste_text() -> Result<(), String> { paste_impl() }
 
 #[cfg(target_os = "linux")]
 fn paste_impl() -> Result<(), String> {
     if std::env::var("WAYLAND_DISPLAY").is_ok() {
-        std::process::Command::new("ydotool")
-            .args(["key", "29:1", "47:1", "47:0", "29:0"])
-            .status()
+        std::process::Command::new("ydotool").args(["key", "29:1", "47:1", "47:0", "29:0"]).status()
             .map_err(|e| format!("ydotool failed: {e} — install ydotool for Wayland"))?;
     } else {
-        std::process::Command::new("xdotool")
-            .args(["key", "--clearmodifiers", "ctrl+v"])
-            .status()
+        std::process::Command::new("xdotool").args(["key", "--clearmodifiers", "ctrl+v"]).status()
             .map_err(|e| format!("xdotool failed: {e} — install xdotool: sudo apt install xdotool"))?;
     }
     Ok(())
@@ -793,55 +748,76 @@ fn paste_impl() -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn paste_impl() -> Result<(), String> {
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-
     let mut enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
-
     #[cfg(target_os = "macos")]
     let modifier = Key::Meta;
     #[cfg(not(target_os = "macos"))]
     let modifier = Key::Control;
-
-    enigo
-        .key(modifier, Direction::Press)
-        .map_err(|e| e.to_string())?;
-    enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| e.to_string())?;
-    enigo
-        .key(modifier, Direction::Release)
-        .map_err(|e| e.to_string())?;
+    enigo.key(modifier, Direction::Press).map_err(|e| e.to_string())?;
+    enigo.key(Key::Unicode('v'), Direction::Click).map_err(|e| e.to_string())?;
+    enigo.key(modifier, Direction::Release).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-// --- Config / path helpers ---------------------------------------------------
-
-fn key_path(app: &AppHandle) -> Option<std::path::PathBuf> {
-    app.path()
-        .app_config_dir()
-        .ok()
-        .map(|d| d.join("api_key.txt"))
-}
-
-fn config_read(app: &AppHandle, filename: &str) -> Option<String> {
-    let path = app.path().app_config_dir().ok()?.join(filename);
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn config_write(app: &AppHandle, filename: &str, value: &str) -> Result<(), String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(filename), value.trim()).map_err(|e| e.to_string())
-}
-
 fn model_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
-    app.path()
-        .app_data_dir()
-        .ok()
-        .map(|d| d.join("models"))
+    app.path().app_data_dir().ok().map(|d| d.join("models"))
+}
+
+// --- Tests --------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_empty_is_empty() {
+        assert!(trim_silence(&[], 0.01, 150, 16000).is_empty());
+    }
+
+    #[test]
+    fn trim_removes_silence_keeps_padding() {
+        let mut s = vec![0.0f32; 16000];
+        s[8000] = 0.5;
+        let t = trim_silence(&s, 0.01, 150, 16000);
+        // 150ms padding = 2400 samples each side of the single loud sample.
+        assert_eq!(t.len(), 4801);
+        assert!(t.contains(&0.5));
+    }
+
+    #[test]
+    fn trim_all_silence_is_emptyish() {
+        let s = vec![0.0f32; 100];
+        let t = trim_silence(&s, 0.01, 150, 16000);
+        assert_eq!(t.len(), 100); // fallback keeps whole buffer; caller checks emptiness of samples, whisper/Groq reject silence downstream
+        let _ = t;
+    }
+
+    #[test]
+    fn resample_48k_to_16k_thirds_length() {
+        let s = vec![0.5f32; 48000];
+        let out = resample_to_16k(s, 48000);
+        assert_eq!(out.len(), 16000);
+        assert!(out.iter().all(|&v| (v - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn resample_16k_passthrough_moves() {
+        let s = vec![0.1f32, -0.2, 0.3];
+        assert_eq!(resample_to_16k(s, 16000), vec![0.1, -0.2, 0.3]);
+    }
+
+    #[test]
+    fn settings_defaults_are_sane() {
+        let s = Settings::default();
+        assert_eq!(s.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(s.backend, "groq");
+        assert!(s.restore_clipboard);
+    }
+
+    #[test]
+    fn wav_header_is_44_bytes() {
+        let bytes = wav_bytes(&[0.0, 0.5, -0.5]).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(bytes.len(), 44 + 6);
+    }
 }

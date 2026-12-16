@@ -20,6 +20,9 @@ jobs:
           - platform: windows-latest
             args: "--bundles msi,nsis"
             name: Windows
+          - platform: macos-latest
+            args: "--bundles dmg"
+            name: macOS
 
     runs-on: ${{ matrix.platform }}
     name: Build ${{ matrix.name }}

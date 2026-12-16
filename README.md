@@ -18,8 +18,7 @@ Pre-built installers for every release are published on the [GitHub Releases pag
 | Linux (Fedora/RHEL) | `.rpm` |
 | Linux (any distro) | `.AppImage` |
 | Windows | `.msi` or `.exe` (NSIS installer) |
-
-> **macOS:** not currently distributed via Releases. Build from source (see [Setup & run](#setup--run)).
+| macOS | `.dmg` (Apple Silicon, unsigned) |
 
 > **Windows first launch:** SmartScreen may show "Windows protected your PC" — click **More info** → **Run anyway**.
 
@@ -199,8 +198,16 @@ Open via tray icon or the **⚙** button in the main window.
 | Model | Which downloaded GGML model to use for local transcription |
 | Hotkey | Click the field, then press your shortcut to capture it (e.g. `Ctrl+Shift+D`, `Alt+Space`). Any combo your OS recognises will work. |
 | Hotkey mode | **Tap** (press to toggle) or **Hold** (push-to-talk — record while held) |
-| Language | ISO code (`en`, `fr`, `de`…) — skips auto-detect, saves ~100 ms. Leave blank for auto. |
+| Language | Pick from the dropdown — a fixed language skips auto-detect, saves ~100 ms. |
+| Microphone | Input device dropdown, plus a level test meter. |
+| Noise gate / Silence trim | Sensitivity sliders for the live gate and the VAD trim. |
+| Smart cleanup style | Polished, meeting notes, email, code note, or a custom prompt (fast model by default). |
+| Launch at login | Start hidden in the tray on login. |
+| Restore previous clipboard | After pasting, your previous clipboard content is put back. |
+| Transcript history | Last 50 dictations on the home screen — copy, re-paste, or delete. |
 
+Settings save automatically as you change them (single `settings.json`; your
+Groq API key goes to the OS keyring where available, with a `0600` file fallback).
 Settings are saved to the OS app-config directory:
 - Linux: `~/.config/com.yap.app/`
 - Windows: `%APPDATA%\com.yap.app\`
@@ -222,7 +229,7 @@ Output is in `src-tauri/target/release/bundle/`:
 | Windows | `.msi` + `.exe` (NSIS installer) |
 | macOS | `.dmg` + `.app` |
 
-The release profile uses LTO + dead-code stripping (`opt-level = "z"`, `strip = true`) to keep the binary small.
+The release profile uses thin LTO + `opt-level = 3` + stripping to balance size and runtime speed.
 
 ### Cross-compilation notes
 
@@ -233,7 +240,7 @@ Tauri does not support cross-compilation out of the box — build on the target 
 
 ### Cutting a release
 
-A GitHub Actions workflow at [`.github/workflows/release.yml`](.github/workflows/release.yml) builds installers for **Linux** and **Windows** in parallel and uploads them to a GitHub Release. (macOS builds are currently disabled — build locally if needed.)
+A GitHub Actions workflow at [`.github/workflows/release.yml`](.github/workflows/release.yml) builds installers for **Linux**, **Windows**, and **macOS** in parallel and uploads them to a GitHub Release.
 
 To publish a new version:
 
@@ -303,7 +310,7 @@ yap/
 2. **Noise gate** — Samples below 0.5% amplitude are zeroed during capture to cut background hiss.
 3. **VAD trim** — After recording stops, silence is trimmed from both ends (threshold 1%, 150 ms padding).
 4. **Resample** — Linear interpolation to 16 kHz if the device captured at a different rate.
-5. **Transcribe (Groq)** — `hound` writes a 16-bit PCM WAV to `/tmp/yap_recording.wav`; `reqwest` POSTs it to Groq's `/v1/audio/transcriptions`.
+5. **Transcribe (Groq)** — `hound` encodes a 16-bit PCM WAV in memory; no temp files; `reqwest` POSTs it to Groq's `/v1/audio/transcriptions`.
 6. **Transcribe (Local)** — Raw `f32` samples are passed directly to `whisper-rs` (no WAV write). The `WhisperContext` is cached in memory so the model loads only once per session. Inference runs in a `spawn_blocking` thread to avoid blocking the async runtime.
 
 ---
@@ -377,8 +384,6 @@ Recording was very long. The free tier accepts up to 25 MB (~25 min at 16 kHz). 
 
 ## Remaining optimisations
 
-- [ ] **Streaming transcription** — pipe audio chunks to a WebSocket ASR service; partial transcript visible while speaking
-- [ ] **OS keychain for API key** — use the `keyring` crate instead of a plaintext config file
-- [ ] **Auto-start on login** — `tauri-plugin-autostart`
-- [ ] **Transcript history** — store last N transcripts with timestamps via `tauri-plugin-store`
-- [ ] **Configurable VAD threshold** — expose noise gate and silence threshold in settings
+- [ ] **Streaming transcription** — pipe audio chunks to a WebSocket ASR service; partial transcript visible while speaking. Needs a streaming-capable provider (Groq's Whisper endpoint is REST-only), so this is deferred until usage says users want it.
+- [ ] **Model download resume** — HTTP Range resume for large GGML models (a dropped connection currently restarts the download; progress events are throttled to 10/s).
+- [ ] **Signed builds** — code-signing certificates for macOS/Windows to remove Gatekeeper/SmartScreen warnings.

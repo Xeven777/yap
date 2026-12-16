@@ -4,7 +4,7 @@ pub use commands::{HttpClient, LocalWhisperState, RecordingState};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Manager, PhysicalPosition, WindowEvent,
+    Manager, WindowEvent,
 };
 
 pub fn run() {
@@ -13,22 +13,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .manage(RecordingState::default())
         .manage(HttpClient(reqwest::Client::new()))
         .manage(LocalWhisperState::default())
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 win.show().ok();
-            }
-
-            if let Some(pill) = app.get_webview_window("pill") {
-                if let Ok(Some(monitor)) = app.primary_monitor() {
-                    let sz = monitor.size();
-                    let x = sz.width as i32 / 2 - 130;
-                    let y = sz.height as i32 - 160;
-                    pill.set_position(PhysicalPosition::new(x, y)).ok();
-                }
             }
 
             let settings_item =
@@ -65,22 +56,18 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::start_recording,
+            commands::cancel_recording,
             commands::stop_recording,
+            commands::get_settings,
+            commands::save_settings,
             commands::get_api_key,
             commands::save_api_key,
             commands::paste_text,
-            commands::get_hotkey,
-            commands::save_hotkey,
-            commands::get_hotkey_mode,
-            commands::save_hotkey_mode,
-            commands::get_language,
-            commands::save_language,
-            commands::get_backend,
-            commands::save_backend,
-            commands::get_active_model,
-            commands::save_active_model,
-            commands::get_cleanup_enabled,
-            commands::save_cleanup_enabled,
+            commands::list_input_devices,
+            commands::warm_model,
+            commands::get_history,
+            commands::clear_history,
+            commands::delete_history,
             commands::list_models,
             commands::download_model,
             commands::cancel_download,

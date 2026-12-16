@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import { onMount } from "svelte";
@@ -6,6 +7,18 @@
   type Status = "idle" | "recording" | "transcribing" | "done" | "error";
 
   let status: Status = $state("idle");
+  let elapsed = $state(0);
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let elapsedLabel = $derived(` · ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`);
+  function startTimer() {
+    stopTimer();
+    elapsed = 0;
+    timer = setInterval(() => (elapsed += 1), 1000);
+  }
+  function stopTimer() {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
 
   const labels: Record<Status, string> = {
     idle: "",
@@ -20,32 +33,37 @@
     await listen<Status>("yap://state", async (e) => {
       status = e.payload;
       if (status === "idle") {
+        stopTimer();
         await win.hide();
       } else {
+        if (status === "recording") startTimer(); else stopTimer();
+        await win.center().catch(() => {});
         await win.show();
       }
     });
   });
 </script>
 
-<div class="shell {status}">
+<div
+  class="shell {status}"
+  role={status === "recording" ? "button" : undefined}
+  title={status === "recording" ? "Click to cancel recording" : undefined}
+  onclick={() => {
+    if (status === "recording") invoke("cancel_recording").catch(() => {});
+  }}
+>
   <div class="loader" aria-hidden="true">
     <span class="ball a"></span>
     <span class="ball b"></span>
   </div>
 
   {#if labels[status]}
-    <span class="text">{labels[status]}</span>
+    <span class="text">{labels[status]}{#if status === "recording"}{elapsedLabel}{/if}</span>
   {/if}
 </div>
 
 <style>
   .shell {
-    --ink: #231e17;
-    --yellow: #fcf300;
-    --blue: #058ed9;
-    --white: #ffffff;
-    --red: #ff5b5b;
 
     --bg: var(--ink);
     --fg: var(--yellow);
@@ -63,6 +81,7 @@
     font-family: 'Cherry Bomb One', 'Poppins', system-ui, sans-serif;
     font-size: 17px;
     font-weight: 400;
+    cursor: pointer;
     letter-spacing: 0.5px;
     user-select: none;
     white-space: nowrap;
